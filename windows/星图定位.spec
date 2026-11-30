@@ -1,6 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
+import importlib.metadata as md
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_all, collect_data_files
+from PyInstaller.utils.hooks import collect_all, collect_data_files, copy_metadata
 
 repo_root = Path(SPECPATH).resolve().parent
 
@@ -17,6 +18,8 @@ for pkg in (
     "webview",
     "clr_loader",
     "pythonnet",
+    "pyimg4",
+    "ipsw_parser",
     "pytcp",
     "bytestruct",
     "opack2",
@@ -36,6 +39,14 @@ for pkg in (
         hiddenimports += h
     except Exception:
         pass
+
+for dist in md.distributions():
+    dist_name = dist.metadata.get("Name")
+    if dist_name:
+        try:
+            datas += copy_metadata(dist_name)
+        except Exception:
+            pass
 
 datas += collect_data_files("certifi")
 
