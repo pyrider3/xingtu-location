@@ -1,6 +1,6 @@
 # 星图定位
 
-Linux 桌面端 iPhone 模拟定位与模拟跑步工具（GTK 4 + Libadwaita 原生界面）。
+跨平台（Linux / Windows）桌面端 iPhone 模拟定位与模拟跑步工具。
 
 ## 功能特性
 
@@ -13,7 +13,35 @@ Linux 桌面端 iPhone 模拟定位与模拟跑步工具（GTK 4 + Libadwaita �
   - **实时配速与拟真控制**：速度滑块（`3.0 – 20.0 km/h`）与配速预设实时生效，支持**单程到达 / 环形循环 / 往返折返**、拟真步频与 GPS 微波动、视角跟随与即时暂停/继续。
 - **全新工作室 UI**：全屏地图搭配悬浮圆角控制坞，支持**深色 / 浅色**界面及 **暗夜 / 极简 / 标准 / 卫星** 四种地图样式，并在设备断线时自动重连、关闭时自动恢复真实定位。
 
-## 安装与启动
+---
+
+## Windows 版安装与使用
+
+### 方式一：下载 GitHub Actions 自动构建的便携版
+前往本仓库的 **Actions**（或 Releases）下载最新生成的 `XingtuLocation-Windows-x64.zip`，解压后直接双击运行 `星图定位.exe`。
+
+### 方式二：从源码运行或自行打包
+1. 提前安装 **Apple Devices**（Microsoft Store）或 **iTunes**（用于提供 Apple 移动设备 USB 驱动与 `usbmuxd` 服务）。
+2. 解锁 iPhone 并用数据线连接电脑、点击信任此电脑（iOS 16+ 需在隐私与安全性中开启**开发者模式**）。
+3. 双击 [windows/启动.bat](windows/启动.bat)（首次运行将自动创建 `.venv` 并安装 `windows/requirements.txt` 中的 `pymobiledevice3`、`pywebview`、`Pillow`），或手动执行：
+
+```bat
+python -m venv .venv
+.venv\Scripts\pip install -r windows\requirements.txt
+.venv\Scripts\pythonw windows\win_app.py
+```
+
+如需在 Windows 上自行打包单目录绿色版 `.exe`：
+
+```bat
+windows\build_exe.bat
+```
+
+Windows 版使用系统内置的 **Microsoft Edge WebView2** 渲染界面，纯 Python 通过 `pymobiledevice3` 原生 `usbmux` 与用户态隧道通信，无需管理员权限或额外的 `libimobiledevice` 可执行文件。
+
+---
+
+## Linux 版安装与使用
 
 需要 Linux、Python 3、GTK 4、Libadwaita、PyGObject、PangoCairo、Pillow、usbmuxd 和 libimobiledevice 工具，以及已解锁并信任电脑的 iPhone（iOS 16+ 需开启开发者模式）。
 
@@ -30,6 +58,8 @@ sudo pacman -S python-gobject gtk4 libadwaita python-pillow usbmuxd libimobilede
 ```
 
 如需指定外部 `pymobiledevice3` 虚拟环境路径，可设置环境变量 `XINGTU_ENV_PYTHON` 或 `PYMOBILEDEVICE3`。
+
+---
 
 ## 注意事项
 

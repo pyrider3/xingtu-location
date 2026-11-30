@@ -1,4 +1,4 @@
-"""Persistent asyncio worker running inside ios-location-env for low-latency GPS updates."""
+"""Persistent asyncio worker for low-latency GPS updates and cross-platform usbmux probing."""
 
 from __future__ import annotations
 
@@ -8,6 +8,9 @@ import sys
 import threading
 from typing import Any
 
+from pymobiledevice3 import usbmux
+from pymobiledevice3.exceptions import ConnectionFailedToUsbmuxdError
+from pymobiledevice3.lockdown import create_using_usbmux
 from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
 from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
 from pymobiledevice3.services.dvt.instruments.location_simulation import LocationSimulation
@@ -16,6 +19,49 @@ from pymobiledevice3.services.dvt.instruments.location_simulation import Locatio
 def emit(payload: dict[str, Any]) -> None:
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
     sys.stdout.flush()
+
+
+async def probe_usbmux_device() -> dict[str, Any]:
+    """Probe connected iPhone via usbmuxd without requiring external libimobiledevice binaries."""
+    try:
+        devices = await asyncio.wait_for(usbmux.list_devices(), timeout=3.0)
+    except ConnectionFailedToUsbmuxdError:
+        return {"connected": False, "name": "", "driver_missing": sys.platform == "win32"}
+    except Exception:
+        return {"connected": False, "name": "", "driver_missing": False}
+
+    usb_devices = [d for d in devices if getattr(d, "is_usb", True)]
+    target = usb_devices[0] if usb_devices else (devices[0] if devices else None)
+    if target is None:
+        return {"connected": False, "name": "", "driver_missing": False}
+
+    name = ""
+    try:
+        ld = await asyncio.wait_for(
+            create_using_usbmux(serial=target.serial, autopair=False),
+            timeout=2.5,
+        )
+        try:
+            val = await asyncio.wait_for(ld.get_value(key="DeviceName"), timeout=2.0)
+            if isinstance(val, str):
+                name = val.strip()
+        finally:
+            await ld.close()
+    except Exception:
+        pass
+    return {"connected": True, "name": name or "iPhone", "driver_missing": False}
+
+
+async def clear_location_once() -> bool:
+    """One-shot clear for frozen fallback calls."""
+    tunnel = UserspaceRsdTunnel()
+    rsd = await asyncio.wait_for(tunnel.aopen(), timeout=12.0)
+    try:
+        async with DvtProvider(rsd) as dvt, LocationSimulation(dvt) as sim:
+            await asyncio.wait_for(sim.clear(), timeout=6.0)
+            return True
+    finally:
+        await asyncio.wait_for(tunnel.aclose(), timeout=4.0)
 
 
 class BridgeState:
@@ -92,14 +138,7 @@ async def run_bridge() -> None:
             ok = False
             detail = ""
             try:
-                tunnel = UserspaceRsdTunnel()
-                rsd = await asyncio.wait_for(tunnel.aopen(), timeout=12.0)
-                try:
-                    async with DvtProvider(rsd) as dvt, LocationSimulation(dvt) as sim:
-                        await asyncio.wait_for(sim.clear(), timeout=6.0)
-                        ok = True
-                finally:
-                    await asyncio.wait_for(tunnel.aclose(), timeout=4.0)
+                ok = await clear_location_once()
             except Exception as exc:
                 detail = str(exc)
             state.mode = "idle"
@@ -150,8 +189,26 @@ async def run_bridge() -> None:
                 pass
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if "--probe-once" in args:
+        info = asyncio.run(probe_usbmux_device())
+        emit(info)
+        return 0
+    if "--clear-once" in args:
+        ok = False
+        try:
+            ok = asyncio.run(clear_location_once())
+        except Exception:
+            ok = False
+        emit({"event": "cleared", "ok": ok})
+        return 0 if ok else 1
     try:
         asyncio.run(run_bridge())
     except KeyboardInterrupt:
         pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

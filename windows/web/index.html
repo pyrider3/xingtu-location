@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      var saved = localStorage.getItem("color-scheme");
+      if (saved === "light" || saved === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = saved;
+      }
+    } catch (e) {}
+  </script>
+  <title>星图定位</title>
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <canvas id="map-canvas" aria-label="交互式地图"></canvas>
+
+    <!-- Collapsed Restore Pill -->
+    <button id="expand-dock-btn" class="floating-pill expand-btn" type="button" hidden aria-label="展开控制面板">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9 4v16"/></svg>
+      <span>星图定位</span>
+    </button>
+
+    <!-- Context Hint Pill (aligned past dock) -->
+    <div id="map-note" class="floating-note" role="status" aria-live="polite">点击地图任意位置选择传送坐标</div>
+
+    <!-- Top-Right Map Style & Utility Pills -->
+    <div class="top-right-hud">
+      <div class="floating-pill style-pill" role="radiogroup" aria-label="地图样式">
+        <button class="hud-map-btn" type="button" data-map-style="dark" aria-pressed="true">暗夜</button>
+        <button class="hud-map-btn" type="button" data-map-style="voyager" aria-pressed="false">极简</button>
+        <button class="hud-map-btn" type="button" data-map-style="osm" aria-pressed="false">标准</button>
+        <button class="hud-map-btn" type="button" data-map-style="satellite" aria-pressed="false">卫星</button>
+      </div>
+      <div class="floating-pill util-pill">
+        <button id="theme-toggle-btn" class="hud-map-btn" type="button" title="切换深色/浅色界面" aria-label="切换深色或浅色界面">
+          <svg class="icon icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+          <svg class="icon icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11Z"/></svg>
+        </button>
+        <button id="collapse-dock-btn" class="hud-map-btn" type="button" title="收起左侧面板" aria-label="收起左侧面板">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9 4v16"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- Bottom-Center Live Telemetry Bar (shown during active run) -->
+    <div id="live-hud" class="hud-bar" hidden>
+      <div class="hud-text">
+        <div id="hud-status-lbl" class="section-title">● 模拟跑步中 · 第 1 圈</div>
+        <div id="hud-metrics-lbl" class="place-title tabular">0 m / 0 m · 5'27"/km · 00:00</div>
+      </div>
+      <button id="hud-pause-btn" class="chip-btn" type="button" title="暂停 / 继续" aria-label="暂停或继续跑步">
+        <svg id="hud-pause-icon" class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="5" width="3.8" height="14" rx="1" fill="currentColor" stroke="none"/><rect x="13.7" y="5" width="3.8" height="14" rx="1" fill="currentColor" stroke="none"/></svg>
+      </button>
+      <button id="hud-stop-btn" class="cta-danger" type="button">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2.5" fill="currentColor" stroke="none"/></svg>
+        <span>结束</span>
+      </button>
+    </div>
+
+    <!-- Bottom-Right Zoom & Attribution -->
+    <div class="bottom-right-hud">
+      <div class="floating-pill zoom-pill">
+        <button id="zoom-in-btn" class="hud-map-btn" type="button" title="放大地图" aria-label="放大地图">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
+        <button id="zoom-out-btn" class="hud-map-btn" type="button" title="缩小地图" aria-label="缩小地图">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/></svg>
+        </button>
+        <button id="recenter-btn" class="hud-map-btn" type="button" title="定位到当前目标" aria-label="定位到当前目标">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
+        </button>
+      </div>
+      <a id="attribution-link" class="attribution-pill" href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">© OpenStreetMap contributors</a>
+    </div>
+
+    <!-- Left Floating Studio Dock -->
+    <aside id="studio-dock" class="studio-dock" aria-label="控制面板">
+      <header class="dock-header">
+        <div class="brand-row">
+          <img class="brand-logo" src="/icon.svg" alt="" width="32" height="32">
+          <div class="brand-text">
+            <div class="brand-title">星图定位</div>
+            <div class="muted-note">iOS 位置模拟与跑步轨迹工作室</div>
+          </div>
+          <span class="brand-badge">WIN</span>
+        </div>
+
+        <div class="segmented mode-switch" role="tablist" aria-label="功能模式">
+          <button id="mode-pin-btn" class="seg-btn active" type="button" role="tab" aria-selected="true" data-mode="pin">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-6-5.3-6-10a6 6 0 1 1 12 0c0 4.7-6 10-6 10Z"/><circle cx="12" cy="11" r="2.2"/></svg>
+            <span>定点传送</span>
+          </button>
+          <button id="mode-run-btn" class="seg-btn" type="button" role="tab" aria-selected="false" data-mode="run">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="14.5" cy="4.5" r="1.8"/><path d="M7.5 11.5 10.5 9l3.2 1.2 2.8-2.2M10.5 9 9 14l4.5 2.2L12 21M9 14 5.5 17.5M13.5 10.2 16 14l3 1"/></svg>
+            <span>模拟跑步</span>
+          </button>
+        </div>
+      </header>
+
+      <div class="dock-scroll">
+        <!-- Search Pill -->
+        <form id="search-form" class="search-pill">
+          <svg class="icon search-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input id="search-input" class="search-input" type="search" placeholder="搜索城市、公园、校园或街道…" autocomplete="off" aria-label="搜索地点">
+          <button id="search-btn" class="chip-btn" type="submit">搜索</button>
+        </form>
+
+        <div id="search-results" class="search-results-card" hidden></div>
+        <div id="feedback-banner" class="feedback-banner" role="status" hidden></div>
+
+        <!-- Pin Mode Panel -->
+        <section id="panel-pin" class="mode-panel" aria-labelledby="mode-pin-btn">
+          <div class="card">
+            <div class="card-head">
+              <span class="section-title">目标位置</span>
+              <button id="copy-coords-btn" class="chip-btn" type="button" disabled>
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                <span id="copy-coords-lbl">复制坐标</span>
+              </button>
+            </div>
+            <div id="pin-place-name" class="place-title">在右侧地图点击选点，或上方搜索地点</div>
+            <div class="coord-row">
+              <span id="pin-coords" class="mono-coord">—</span>
+              <button id="to-run-btn" class="chip-btn" type="button" disabled>设为跑步起点</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="section-title">最近使用</span>
+              <span class="muted-note">点击快速传送</span>
+            </div>
+            <div id="recents-list" class="recents-list"></div>
+          </div>
+        </section>
+
+        <!-- Run Mode Panel -->
+        <section id="panel-run" class="mode-panel" hidden aria-labelledby="mode-run-btn">
+          <!-- Live Telemetry Card (front-and-center when running) -->
+          <div id="run-telemetry-card" class="card" hidden>
+            <div class="card-head">
+              <span id="run-state-badge" class="section-title">● 模拟跑步中</span>
+              <span id="run-lap-badge" class="brand-badge">第 1 圈</span>
+            </div>
+            <div class="progress-track" aria-hidden="true">
+              <div id="run-progress-fill" class="progress-fill"></div>
+            </div>
+            <div class="metrics-grid-2">
+              <div class="metric-tile">
+                <div class="metric-label">已跑距离</div>
+                <div id="tele-dist" class="metric-value tabular">0 m</div>
+              </div>
+              <div class="metric-tile">
+                <div class="metric-label">已用时间</div>
+                <div id="tele-time" class="metric-value tabular">00:00</div>
+              </div>
+              <div class="metric-tile">
+                <div class="metric-label">实时配速</div>
+                <div id="tele-pace" class="metric-value tabular">5'27"/km</div>
+              </div>
+              <div class="metric-tile">
+                <div class="metric-label">本圈剩余</div>
+                <div id="tele-eta" class="metric-value tabular">00:00</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Route Builder Card -->
+          <div class="card">
+            <div class="card-head">
+              <span class="section-title">跑步路线规划</span>
+              <span class="muted-note">右键节点可删除</span>
+            </div>
+            <div class="metrics-grid-3">
+              <div class="metric-tile">
+                <div class="metric-label">路线总长</div>
+                <div id="route-dist" class="metric-value tabular">0 m</div>
+              </div>
+              <div class="metric-tile">
+                <div class="metric-label">预计用时</div>
+                <div id="route-eta" class="metric-value tabular">00:00</div>
+              </div>
+              <div class="metric-tile">
+                <div class="metric-label">路径节点</div>
+                <div id="route-pts" class="metric-value tabular">0</div>
+              </div>
+            </div>
+
+            <div class="tool-strip">
+              <button id="undo-wp-btn" class="chip-btn tool-btn" type="button" disabled>
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+                <span>撤销</span>
+              </button>
+              <button id="close-loop-btn" class="chip-btn tool-btn" type="button" disabled>
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+                <span>闭合</span>
+              </button>
+              <button id="clear-route-btn" class="chip-btn tool-btn" type="button" disabled>
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4.5A1.5 1.5 0 0 1 9.5 3h5A1.5 1.5 0 0 1 16 4.5V6"/><path d="M19 6l-1 13.5A2 2 0 0 1 16 21H8a2 2 0 0 1-2-1.5L5 6"/></svg>
+                <span>清空</span>
+              </button>
+              <button id="import-gpx-btn" class="chip-btn tool-btn" type="button">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4"/><path d="m7.5 8.5 4.5-4.5 4.5 4.5"/><path d="M4 16.5v2A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5v-2"/></svg>
+                <span>导入</span>
+              </button>
+              <button id="export-gpx-btn" class="chip-btn tool-btn" type="button" disabled>
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11"/><path d="m7.5 10.5 4.5 4.5 4.5-4.5"/><path d="M4 16.5v2A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5v-2"/></svg>
+                <span>导出</span>
+              </button>
+            </div>
+            <input id="gpx-file-input" type="file" accept=".gpx" hidden>
+
+            <label class="switch-row">
+              <span>
+                <span class="place-title switch-main">贴合真实道路 / 步道</span>
+                <span class="muted-note switch-sub">自动沿街道规划路线，离线时回退直线</span>
+              </span>
+              <input id="snap-switch" class="toggle-switch" type="checkbox" switch checked>
+            </label>
+
+            <div class="auto-loop-box">
+              <div class="auto-head">
+                <svg class="icon accent-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.9 4.7L18.5 9.5l-4.6 1.8L12 16l-1.9-4.7L5.5 9.5l4.6-1.8L12 3Z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15Z"/></svg>
+                <span class="muted-note">一键生成周边跑道（以起点或屏幕中心为准）</span>
+              </div>
+              <div class="gen-row">
+                <button class="chip-btn gen-btn" type="button" data-dist="400" data-kind="oval">400m操场</button>
+                <button class="chip-btn gen-btn" type="button" data-dist="1000" data-kind="road">1 km</button>
+                <button class="chip-btn gen-btn" type="button" data-dist="3000" data-kind="road">3 km</button>
+                <button class="chip-btn gen-btn" type="button" data-dist="5000" data-kind="road">5 km</button>
+                <button class="chip-btn gen-btn" type="button" data-dist="10000" data-kind="road">10 km</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Pace & Physics Card -->
+          <div class="card">
+            <div class="card-head">
+              <label for="speed-slider" class="section-title">配速与拟真控制</label>
+              <span id="speed-label" class="speed-sub tabular">11.0 km/h</span>
+            </div>
+            <div id="pace-label" class="pace-hero tabular">5'27"/km</div>
+
+            <input id="speed-slider" class="pace-slider" type="range" min="3.0" max="20.0" step="0.1" value="11.0" aria-valuetext="11.0 公里每小时">
+
+            <div class="preset-row">
+              <button class="chip-btn speed-chip" type="button" data-speed="5">步行 5</button>
+              <button class="chip-btn speed-chip" type="button" data-speed="8.5">慢跑 8.5</button>
+              <button class="chip-btn speed-chip active-chip" type="button" data-speed="11">配速 11</button>
+              <button class="chip-btn speed-chip" type="button" data-speed="15">冲刺 15</button>
+            </div>
+
+            <div class="segmented loop-switch" role="radiogroup" aria-label="循环模式">
+              <button class="seg-btn loop-btn" type="button" data-loop="once" aria-pressed="false">单程到达</button>
+              <button class="seg-btn loop-btn active" type="button" data-loop="loop" aria-pressed="true">环形循环</button>
+              <button class="seg-btn loop-btn" type="button" data-loop="pingpong" aria-pressed="false">往返折返</button>
+            </div>
+
+            <label class="switch-row compact">
+              <span class="muted-note">拟真步频与 GPS 微波动</span>
+              <input id="natural-switch" class="toggle-switch" type="checkbox" switch checked>
+            </label>
+            <label class="switch-row compact">
+              <span class="muted-note">地图视角跟随跑者</span>
+              <input id="follow-switch" class="toggle-switch" type="checkbox" switch checked>
+            </label>
+          </div>
+        </section>
+      </div>
+
+      <!-- Pinned CTA Dock -->
+      <div class="cta-dock">
+        <div id="cta-pin" class="cta-stack">
+          <button id="pin-start-btn" class="cta-primary" type="button" disabled>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-6-5.3-6-10a6 6 0 1 1 12 0c0 4.7-6 10-6 10Z"/><circle cx="12" cy="11" r="2.2"/></svg>
+            <span>开始模拟定位</span>
+          </button>
+          <button id="pin-stop-btn" class="cta-tonal" type="button">停止并恢复真实定位</button>
+        </div>
+
+        <div id="cta-run" class="cta-stack" hidden>
+          <button id="run-start-btn" class="cta-primary" type="button" disabled>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><polygon points="7,5 19,12 7,19" fill="currentColor" stroke="none"/></svg>
+            <span>开始模拟跑步</span>
+          </button>
+          <button id="run-pause-btn" class="cta-amber" type="button" hidden>
+            <svg id="run-pause-icon" class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="5" width="3.8" height="14" rx="1" fill="currentColor" stroke="none"/><rect x="13.7" y="5" width="3.8" height="14" rx="1" fill="currentColor" stroke="none"/></svg>
+            <span id="run-pause-lbl">暂停跑步</span>
+          </button>
+          <button id="run-stop-btn" class="cta-tonal" type="button">停止并恢复真实定位</button>
+        </div>
+      </div>
+
+      <!-- Bottom Device Footer -->
+      <footer class="device-footer">
+        <span id="status-dot" class="status-dot" aria-hidden="true"></span>
+        <div class="device-text">
+          <div id="device-title" class="place-title">正在检测 iPhone…</div>
+          <div id="device-sub" class="muted-note">请用数据线连接并信任此电脑</div>
+        </div>
+        <svg class="icon device-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M10.5 5.5h3"/><circle cx="12" cy="18.2" r="0.8" fill="currentColor" stroke="none"/></svg>
+      </footer>
+    </aside>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

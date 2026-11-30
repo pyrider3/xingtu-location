@@ -1,0 +1,67 @@
+name: Build Windows Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app.py"
+      - "ios_worker.py"
+      - "routing.py"
+      - "icon.svg"
+      - "windows/**"
+      - ".github/workflows/build-windows.yml"
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r windows/requirements.txt pyinstaller
+
+      - name: Verify backend & worker imports
+        run: |
+          python -c "import routing, app, ios_worker; from windows import win_backend; print('Imports OK')"
+          python ios_worker.py --probe-once
+
+      - name: Build Windows executable with PyInstaller
+        run: |
+          pyinstaller --noconfirm --clean windows/星图定位.spec
+
+      - name: Smoke test frozen executable
+        run: |
+          $p = Start-Process -FilePath "dist\星图定位\星图定位.exe" -ArgumentList "--ios-worker","--probe-once" -NoNewWindow -Wait -PassThru
+          if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist\星图定位\*" -DestinationPath "XingtuLocation-Windows-x64.zip" -Force
+
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: XingtuLocation-Windows-x64
+          path: XingtuLocation-Windows-x64.zip
+          retention-days: 30
+
+      - name: Attach to GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: XingtuLocation-Windows-x64.zip

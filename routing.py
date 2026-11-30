@@ -312,9 +312,8 @@ def generate_road_loop(
     return shifted[::4] + [shifted[0]], shifted, False
 
 
-def parse_gpx(path: str | Path) -> list[tuple[float, float]]:
-    """Parse track/route/way points from a GPX file safely."""
-    raw = Path(path).read_text(encoding="utf-8")
+def parse_gpx_text(raw: str) -> list[tuple[float, float]]:
+    """Parse track/route/way points from GPX XML text safely."""
     if _ENTITY_RE.search(raw):
         raise ValueError("不支持包含 DTD/ENTITY 声明的 GPX 文件")
     root = ET.fromstring(raw)
@@ -342,13 +341,17 @@ def parse_gpx(path: str | Path) -> list[tuple[float, float]]:
     return points
 
 
-def export_gpx(
-    path: str | Path,
+def parse_gpx(path: str | Path) -> list[tuple[float, float]]:
+    """Parse track/route/way points from a GPX file safely."""
+    return parse_gpx_text(Path(path).read_text(encoding="utf-8"))
+
+
+def export_gpx_text(
     points: list[tuple[float, float]],
     speed_kmh: float = 10.0,
     name: str = "星图模拟跑步路线",
-) -> None:
-    """Export a polyline as a timestamped GPX 1.1 track."""
+) -> str:
+    """Serialize a polyline as a timestamped GPX 1.1 track XML string."""
     if len(points) < 2:
         raise ValueError("至少需要 2 个坐标点才能导出 GPX")
     speed_mps = max(0.5, speed_kmh / 3.6)
@@ -367,9 +370,20 @@ def export_gpx(
         stamp = current.isoformat().replace("+00:00", "Z")
         lines.append(f'    <trkpt lat="{lat:.7f}" lon="{lon:.7f}"><time>{stamp}</time></trkpt>')
     lines.extend(["  </trkseg></trk>", "</gpx>"])
+    return "\n".join(lines) + "\n"
+
+
+def export_gpx(
+    path: str | Path,
+    points: list[tuple[float, float]],
+    speed_kmh: float = 10.0,
+    name: str = "星图模拟跑步路线",
+) -> None:
+    """Export a polyline as a timestamped GPX 1.1 track."""
+    xml_text = export_gpx_text(points, speed_kmh=speed_kmh, name=name)
     target = Path(path)
     tmp = target.with_suffix(".tmp")
-    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    tmp.write_text(xml_text, encoding="utf-8")
     tmp.replace(target)
 
 

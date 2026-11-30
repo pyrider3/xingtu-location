@@ -1,0 +1,1378 @@
+/* Xingtu Location & Running Studio — Windows Frontend */
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+
+const MAP_META = {
+  dark: { credit: "© OpenStreetMap contributors", url: "https://www.openstreetmap.org/copyright", bg: "#12161d" },
+  voyager: { credit: "© OpenStreetMap contributors", url: "https://www.openstreetmap.org/copyright", bg: "#eef1f4" },
+  osm: { credit: "© OpenStreetMap contributors", url: "https://www.openstreetmap.org/copyright", bg: "#eae6de" },
+  satellite: { credit: "Tiles © Esri", url: "https://www.esri.com", bg: "#0e151a" },
+};
+
+const TILE_SIZE = 256;
+
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+function project(lat, lon, zoom) {
+  const world = TILE_SIZE * Math.pow(2, zoom);
+  const clamped = clamp(lat, -85.05112878, 85.05112878);
+  const rad = (clamped * Math.PI) / 180;
+  const x = ((lon + 180) / 360) * world;
+  const y = ((1 - Math.asinh(Math.tan(rad)) / Math.PI) / 2) * world;
+  return [x, y];
+}
+
+function unproject(x, y, zoom) {
+  const world = TILE_SIZE * Math.pow(2, zoom);
+  const lat = (Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / world))) * 180) / Math.PI;
+  const lon = ((x / world) * 360) % 360 - 180;
+  return [clamp(lat, -85.0511, 85.0511), lon];
+}
+
+function haversineMeters(lat1, lon1, lat2, lon2) {
+  const R = 6371000;
+  const p1 = (lat1 * Math.PI) / 180;
+  const p2 = (lat2 * Math.PI) / 180;
+  const dp = ((lat2 - lat1) * Math.PI) / 180;
+  const dl = ((lon2 - lon1) * Math.PI) / 180;
+  const a = Math.sin(dp / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
+}
+
+function formatPace(speedKmh) {
+  const sec = Math.round(3600 / Math.max(0.5, speedKmh));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}'${String(s).padStart(2, "0")}"/km`;
+}
+
+function formatDuration(sec) {
+  const total = Math.max(0, Math.round(sec));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function formatDistance(meters) {
+  if (meters < 1000) return `${Math.round(meters)} m`;
+  return `${(meters / 1000).toFixed(2)} km`;
+}
+
+async function api(path, body = null) {
+  const opts = body === null
+    ? { method: "GET" }
+    : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+  const res = await fetch(path, opts);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "操作失败");
+  return data;
+}
+
+class CanvasMap {
+  constructor(canvas, callbacks) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext("2d");
+    this.cb = callbacks;
+    this.style = "dark";
+    this.mode = "pin";
+    this.routeEditable = true;
+    this.zoom = 13;
+    [this.x, this.y] = project(37.86999, 112.54371, this.zoom);
+
+    this.marker = null;
+    this.pinPulsing = false;
+    this.waypoints = [];
+    this.routePath = [];
+    this.completedPath = [];
+    this.remainingPath = [];
+    this.milestones = [];
+
+    this.runnerActive = false;
+    this.runnerPaused = false;
+    this.runnerTarget = null;
+    this.runnerDisplay = null;
+    this.runnerPrev = null;
+    this.runnerAnimStart = 0;
+
+    this.flyFrom = null;
+    this.flyTo = null;
+    this.flyStart = 0;
+
+    this.tiles = new Map();
+    this.loading = new Set();
+    this.failed = new Map();
+
+    this.dragMode = null;
+    this.dragWpIdx = -1;
+    this.dragMoved = false;
+    this.dragOrigin = [0, 0];
+    this.dragMapStart = [0, 0];
+    this.hoverWpIdx = -1;
+
+    this._bindEvents();
+    this._resize();
+    window.addEventListener("resize", () => this._resize());
+    requestAnimationFrame((ts) => this._frame(ts));
+  }
+
+  _resize() {
+    const dpr = window.devicePixelRatio || 1;
+    const rect = this.canvas.getBoundingClientRect();
+    this.width = Math.max(1, rect.width);
+    this.height = Math.max(1, rect.height);
+    this.canvas.width = Math.round(this.width * dpr);
+    this.canvas.height = Math.round(this.height * dpr);
+    this.dpr = dpr;
+  }
+
+  _bindEvents() {
+    this.canvas.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      this.canvas.setPointerCapture(e.pointerId);
+      this.flyTo = null;
+      this.dragOrigin = [e.clientX, e.clientY];
+      this.dragMapStart = [this.x, this.y];
+      this.dragMoved = false;
+
+      const hit = this.routeEditable ? this._hitWaypoint(e.clientX, e.clientY) : -1;
+      if (hit >= 0) {
+        this.dragMode = "waypoint";
+        this.dragWpIdx = hit;
+      } else {
+        this.dragMode = "pan";
+        this.dragWpIdx = -1;
+      }
+      this.canvas.style.cursor = "grabbing";
+    });
+
+    this.canvas.addEventListener("pointermove", (e) => {
+      if (!this.dragMode) {
+        const hit = this.routeEditable ? this._hitWaypoint(e.clientX, e.clientY) : -1;
+        if (hit !== this.hoverWpIdx) {
+          this.hoverWpIdx = hit;
+          this.canvas.style.cursor = hit >= 0 ? "grab" : (this.mode === "run" && this.routeEditable ? "crosshair" : "grab");
+        }
+        return;
+      }
+      const dx = e.clientX - this.dragOrigin[0];
+      const dy = e.clientY - this.dragOrigin[1];
+      if (Math.hypot(dx, dy) >= 4) this.dragMoved = true;
+      if (!this.dragMoved) return;
+
+      if (this.dragMode === "pan") {
+        this.x = this.dragMapStart[0] - dx;
+        this.y = this.dragMapStart[1] - dy;
+        this._normalize();
+      } else if (this.dragMode === "waypoint") {
+        const geo = this._screenToGeo(e.clientX, e.clientY);
+        if (geo) this.cb.onWaypointDrag(this.dragWpIdx, geo[0], geo[1], false);
+      }
+    });
+
+    this.canvas.addEventListener("pointerup", (e) => {
+      if (e.button !== 0 || !this.dragMode) return;
+      const mode = this.dragMode;
+      const idx = this.dragWpIdx;
+      const moved = this.dragMoved;
+      this.dragMode = null;
+      this.dragWpIdx = -1;
+      this.canvas.style.cursor = this.hoverWpIdx >= 0 ? "grab" : (this.mode === "run" && this.routeEditable ? "crosshair" : "grab");
+
+      if (mode === "waypoint" && moved) {
+        const geo = this._screenToGeo(e.clientX, e.clientY);
+        if (geo) this.cb.onWaypointDrag(idx, geo[0], geo[1], true);
+        return;
+      }
+      if (!moved) {
+        const geo = this._screenToGeo(this.dragOrigin[0], this.dragOrigin[1]);
+        if (!geo) return;
+        if (this.mode === "run" && this.routeEditable) this.cb.onWaypointAdd(geo[0], geo[1]);
+        else if (this.mode === "pin") this.cb.onPick(geo[0], geo[1]);
+      }
+    });
+
+    this.canvas.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      if (this.mode === "run" && this.routeEditable) {
+        const hit = this._hitWaypoint(e.clientX, e.clientY, 18);
+        if (hit >= 0) this.cb.onWaypointRemove(hit);
+      }
+    });
+
+    this.canvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      if (!e.deltaY) return;
+      this.changeZoom(e.deltaY < 0 ? 1 : -1, e.clientX, e.clientY);
+    }, { passive: false });
+  }
+
+  _normalize() {
+    const world = TILE_SIZE * Math.pow(2, this.zoom);
+    this.x = ((this.x % world) + world) % world;
+    this.y = clamp(this.y, 0, world);
+  }
+
+  _geoToScreen(lat, lon) {
+    const [px, py] = project(lat, lon, this.zoom);
+    const world = TILE_SIZE * Math.pow(2, this.zoom);
+    const sx = this.width / 2 + (((px - this.x + world / 2) % world + world) % world) - world / 2;
+    const sy = this.height / 2 + (py - this.y);
+    return [sx, sy];
+  }
+
+  _screenToGeo(sx, sy) {
+    const wx = this.x + (sx - this.width / 2);
+    const wy = this.y + (sy - this.height / 2);
+    const world = TILE_SIZE * Math.pow(2, this.zoom);
+    if (wy < 0 || wy > world) return null;
+    return unproject(wx, wy, this.zoom);
+  }
+
+  _hitWaypoint(sx, sy, radius = 15) {
+    if (this.mode !== "run" || !this.waypoints.length) return -1;
+    let best = -1;
+    let bestDist = radius;
+    this.waypoints.forEach(([lat, lon], i) => {
+      const [wx, wy] = this._geoToScreen(lat, lon);
+      const d = Math.hypot(sx - wx, sy - wy);
+      if (d <= bestDist) { bestDist = d; best = i; }
+    });
+    return best;
+  }
+
+  centerOn(lat, lon, zoom = null, animate = true, leftInset = 0) {
+    const oldZoom = this.zoom;
+    const targetZoom = zoom === null ? oldZoom : clamp(Math.round(zoom), 2, 19);
+    const [tx0, ty] = project(lat, lon, targetZoom);
+    const tx = tx0 - leftInset / 2;
+    if (!animate || Math.abs(targetZoom - oldZoom) > 4) {
+      this.zoom = targetZoom;
+      this.x = tx;
+      this.y = ty;
+      this._normalize();
+      this.flyTo = null;
+      return;
+    }
+    if (targetZoom !== oldZoom) {
+      const scale = Math.pow(2, targetZoom - oldZoom);
+      this.x *= scale;
+      this.y *= scale;
+      this.zoom = targetZoom;
+      this._normalize();
+    }
+    const world = TILE_SIZE * Math.pow(2, targetZoom);
+    const dx = (((tx - this.x + world / 2) % world + world) % world) - world / 2;
+    this.flyFrom = [this.x, this.y, targetZoom];
+    this.flyTo = [this.x + dx, ty, targetZoom];
+    this.flyStart = performance.now();
+  }
+
+  fitPoints(pts, leftInset = 0) {
+    if (!pts.length) return;
+    if (pts.length === 1) { this.centerOn(pts[0][0], pts[0][1], 15, true, leftInset); return; }
+    let minLat = 90, maxLat = -90, minLon = 180, maxLon = -180;
+    for (const [lat, lon] of pts) {
+      minLat = Math.min(minLat, lat); maxLat = Math.max(maxLat, lat);
+      minLon = Math.min(minLon, lon); maxLon = Math.max(maxLon, lon);
+    }
+    const cLat = (minLat + maxLat) / 2;
+    const cLon = (minLon + maxLon) / 2;
+    const availW = Math.max(300, this.width - leftInset - 80);
+    const availH = Math.max(240, this.height - 160);
+    let bestZ = 14;
+    for (let z = 17; z >= 4; z--) {
+      const [x1, y1] = project(maxLat, minLon, z);
+      const [x2, y2] = project(minLat, maxLon, z);
+      if (Math.abs(x2 - x1) <= availW * 0.78 && Math.abs(y2 - y1) <= availH * 0.78) {
+        bestZ = z;
+        break;
+      }
+    }
+    this.zoom = bestZ;
+    const [tx, ty] = project(cLat, cLon, bestZ);
+    this.x = tx - leftInset / 2;
+    this.y = ty;
+    this._normalize();
+    this.flyTo = null;
+  }
+
+  changeZoom(delta, px = null, py = null) {
+    this.flyTo = null;
+    const next = clamp(this.zoom + delta, 2, 19);
+    if (next === this.zoom) return;
+    const dx = px === null ? 0 : px - this.width / 2;
+    const dy = py === null ? 0 : py - this.height / 2;
+    const factor = Math.pow(2, next - this.zoom);
+    this.x = (this.x + dx) * factor - dx;
+    this.y = (this.y + dy) * factor - dy;
+    this.zoom = next;
+    this._normalize();
+  }
+
+  setRunnerState(active, paused, lat, lon, bearing, completed, remaining) {
+    this.runnerActive = active;
+    this.runnerPaused = paused;
+    this.completedPath = completed || [];
+    this.remainingPath = remaining || [];
+    if (!active || lat === null || lon === null) {
+      this.runnerTarget = null;
+      this.runnerDisplay = null;
+      this.runnerPrev = null;
+      return;
+    }
+    if (!this.runnerDisplay) {
+      this.runnerDisplay = [lat, lon, bearing];
+      this.runnerPrev = [lat, lon, bearing];
+    } else {
+      this.runnerPrev = [...this.runnerDisplay];
+    }
+    this.runnerTarget = [lat, lon, bearing];
+    this.runnerAnimStart = performance.now();
+  }
+
+  _fetchTile(key) {
+    if (this.loading.has(key)) return;
+    this.loading.add(key);
+    const [style, z, x, y] = key.split(":");
+    const img = new Image();
+    img.onload = () => {
+      this.loading.delete(key);
+      this.tiles.set(key, img);
+      if (this.tiles.size > 400) {
+        const firstKey = this.tiles.keys().next().value;
+        this.tiles.delete(firstKey);
+      }
+    };
+    img.onerror = () => {
+      this.loading.delete(key);
+      this.failed.set(key, performance.now() + 16000);
+    };
+    img.src = `/tiles/${style}/${z}/${x}/${y}.png`;
+  }
+
+  _drawFallbackTile(ctx, style, z, tx, ty, dx, dy) {
+    for (const dz of [1, 2]) {
+      const pz = z - dz;
+      if (pz < 2) break;
+      const scale = 1 << dz;
+      const pkey = `${style}:${pz}:${tx >> dz}:${ty >> dz}`;
+      const parent = this.tiles.get(pkey);
+      if (parent) {
+        const srcSize = TILE_SIZE / scale;
+        const sx = (tx % scale) * srcSize;
+        const sy = (ty % scale) * srcSize;
+        ctx.drawImage(parent, sx, sy, srcSize, srcSize, dx, dy, TILE_SIZE, TILE_SIZE);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  _frame(now) {
+    if (this.flyTo && this.flyFrom) {
+      const t = Math.min(1, (now - this.flyStart) / 360);
+      const eased = 1 - Math.pow(1 - t, 3);
+      this.zoom = this.flyTo[2];
+      this.x = this.flyFrom[0] + (this.flyTo[0] - this.flyFrom[0]) * eased;
+      this.y = this.flyFrom[1] + (this.flyTo[1] - this.flyFrom[1]) * eased;
+      this._normalize();
+      if (t >= 1) this.flyTo = null;
+    }
+
+    if (this.runnerActive && this.runnerTarget && !this.runnerPaused && this.runnerPrev) {
+      const t = Math.min(1, (now - this.runnerAnimStart) / 920);
+      const [lat0, lon0, b0] = this.runnerPrev;
+      const [lat1, lon1, b1] = this.runnerTarget;
+      const diff = (((b1 - b0 + 540) % 360) - 180);
+      this.runnerDisplay = [lat0 + (lat1 - lat0) * t, lon0 + (lon1 - lon0) * t, (b0 + diff * t + 360) % 360];
+    }
+
+    this._render(now);
+    requestAnimationFrame((ts) => this._frame(ts));
+  }
+
+  _render(now) {
+    const ctx = this.ctx;
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    ctx.fillStyle = (MAP_META[this.style] || MAP_META.dark).bg;
+    ctx.fillRect(0, 0, this.width, this.height);
+
+    const originX = this.x - this.width / 2;
+    const originY = this.y - this.height / 2;
+    const cols = 1 << this.zoom;
+    const yStart = Math.max(0, Math.floor(originY / TILE_SIZE));
+    const yEnd = Math.min(cols, Math.ceil((originY + this.height) / TILE_SIZE));
+    const xStart = Math.floor(originX / TILE_SIZE);
+    const xEnd = Math.ceil((originX + this.width) / TILE_SIZE);
+
+    const waiting = [];
+    for (const [k, until] of this.failed.entries()) {
+      if (until <= now) this.failed.delete(k);
+    }
+
+    for (let ty = yStart; ty < yEnd; ty++) {
+      for (let tx = xStart; tx < xEnd; tx++) {
+        const wx = ((tx % cols) + cols) % cols;
+        const key = `${this.style}:${this.zoom}:${wx}:${ty}`;
+        const dx = Math.round(tx * TILE_SIZE - originX);
+        const dy = Math.round(ty * TILE_SIZE - originY);
+        const tile = this.tiles.get(key);
+        if (tile) {
+          ctx.drawImage(tile, dx, dy, TILE_SIZE, TILE_SIZE);
+        } else {
+          this._drawFallbackTile(ctx, this.style, this.zoom, wx, ty, dx, dy);
+          if (!this.failed.has(key) && !this.loading.has(key)) {
+            const dist = (dx + 128 - this.width / 2) ** 2 + (dy + 128 - this.height / 2) ** 2;
+            waiting.push([dist, key]);
+          }
+        }
+      }
+    }
+    waiting.sort((a, b) => a[0] - b[0]);
+    for (const [, key] of waiting) {
+      if (this.loading.size >= 8) break;
+      this._fetchTile(key);
+    }
+
+    if (this.mode === "run") this._drawRoute(ctx, now);
+    else if (this.marker) this._drawPin(ctx, this.marker[0], this.marker[1], now);
+
+    this._drawScaleBar(ctx);
+  }
+
+  _drawPin(ctx, lat, lon, now) {
+    const [sx, sy] = this._geoToScreen(lat, lon);
+    if (this.pinPulsing) {
+      const p = ((now / 1000) * 0.9) % 1;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 12 + p * 26, 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(16, 185, 129, ${0.42 * (1 - p)})`;
+      ctx.fill();
+    }
+    ctx.beginPath();
+    ctx.arc(sx, sy, 18, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(16, 185, 129, 0.22)";
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.arc(sx, sy, 9.5, 0, Math.PI * 2);
+    ctx.fillStyle = "#10b981";
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = "#ffffff";
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(sx, sy, 3.2, 0, Math.PI * 2);
+    ctx.fillStyle = "#ffffff";
+    ctx.fill();
+  }
+
+  _strokePolyline(ctx, pts) {
+    if (pts.length < 2) return;
+    ctx.beginPath();
+    pts.forEach(([lat, lon], idx) => {
+      const [sx, sy] = this._geoToScreen(lat, lon);
+      if (idx === 0) ctx.moveTo(sx, sy);
+      else ctx.lineTo(sx, sy);
+    });
+  }
+
+  _drawRoute(ctx, now) {
+    const isDarkMap = this.style === "dark" || this.style === "satellite";
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+
+    if (this.runnerActive && (this.completedPath.length || this.remainingPath.length)) {
+      if (this.remainingPath.length >= 2) {
+        this._strokePolyline(ctx, this.remainingPath);
+        ctx.lineWidth = 6.5;
+        ctx.strokeStyle = "rgba(10, 20, 30, 0.35)";
+        ctx.stroke();
+        ctx.setLineDash([8, 7]);
+        ctx.lineWidth = 3.8;
+        ctx.strokeStyle = isDarkMap ? "rgba(143, 168, 199, 0.85)" : "rgba(100, 116, 139, 0.72)";
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      if (this.completedPath.length >= 2) {
+        this._strokePolyline(ctx, this.completedPath);
+        ctx.lineWidth = 11;
+        ctx.strokeStyle = "rgba(16, 199, 148, 0.26)";
+        ctx.stroke();
+        ctx.lineWidth = 4.8;
+        ctx.strokeStyle = "#14d49e";
+        ctx.stroke();
+      }
+    } else if (this.routePath.length >= 2) {
+      this._strokePolyline(ctx, this.routePath);
+      ctx.lineWidth = 11;
+      ctx.strokeStyle = "rgba(16, 185, 129, 0.22)";
+      ctx.stroke();
+      ctx.lineWidth = 7;
+      ctx.strokeStyle = "rgba(8, 36, 28, 0.45)";
+      ctx.stroke();
+      ctx.lineWidth = 4.2;
+      ctx.strokeStyle = "#17c78f";
+      ctx.stroke();
+      this._drawArrows(ctx, this.routePath);
+    }
+
+    // Milestones (dedup screen overlap)
+    const drawn = [];
+    for (const [lat, lon, label] of this.milestones) {
+      const [sx, sy] = this._geoToScreen(lat, lon);
+      if (drawn.some(([px, py]) => Math.hypot(sx - px, sy - py) < 40)) continue;
+      drawn.push([sx, sy]);
+      this._drawPillLabel(ctx, sx, sy, label, isDarkMap);
+    }
+
+    // Waypoints
+    const total = this.waypoints.length;
+    const isClosed = total >= 3 && haversineMeters(...this.waypoints[0], ...this.waypoints[total - 1]) < 8;
+    this.waypoints.forEach(([lat, lon], idx) => {
+      if (isClosed && idx === total - 1) return;
+      const [sx, sy] = this._geoToScreen(lat, lon);
+      const hovered = idx === this.hoverWpIdx;
+      if (idx === 0) this._drawBadge(ctx, sx, sy, "起", "#10b981", hovered);
+      else if (idx === total - 1 && !isClosed) this._drawBadge(ctx, sx, sy, "终", "#f06347", hovered);
+      else {
+        if (hovered) {
+          ctx.beginPath();
+          ctx.arc(sx, sy, 13, 0, Math.PI * 2);
+          ctx.fillStyle = "rgba(16, 185, 129, 0.28)";
+          ctx.fill();
+        }
+        ctx.beginPath();
+        ctx.arc(sx, sy, hovered ? 7.5 : 5.5, 0, Math.PI * 2);
+        ctx.fillStyle = "#f8fafc";
+        ctx.fill();
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = "#10b981";
+        ctx.stroke();
+      }
+    });
+
+    if (this.runnerActive && this.runnerDisplay) {
+      this._drawRunner(ctx, ...this.runnerDisplay, now);
+    }
+  }
+
+  _drawArrows(ctx, pts) {
+    let acc = 0;
+    let prev = this._geoToScreen(...pts[0]);
+    for (let i = 1; i < pts.length; i++) {
+      const cur = this._geoToScreen(...pts[i]);
+      const dx = cur[0] - prev[0];
+      const dy = cur[1] - prev[1];
+      const len = Math.hypot(dx, dy);
+      if (len < 0.1) continue;
+      acc += len;
+      if (acc >= 92) {
+        acc = 0;
+        ctx.save();
+        ctx.translate((prev[0] + cur[0]) / 2, (prev[1] + cur[1]) / 2);
+        ctx.rotate(Math.atan2(dy, dx));
+        ctx.beginPath();
+        ctx.moveTo(-3.5, -3.5);
+        ctx.lineTo(3, 0);
+        ctx.lineTo(-3.5, 3.5);
+        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = "rgba(255,255,255,0.9)";
+        ctx.stroke();
+        ctx.restore();
+      }
+      prev = cur;
+    }
+  }
+
+  _drawPillLabel(ctx, x, y, text, dark) {
+    ctx.font = "700 10.5px 'Segoe UI', 'Microsoft YaHei UI', sans-serif";
+    const w = ctx.measureText(text).width + 12;
+    const h = 18;
+    ctx.beginPath();
+    ctx.roundRect(x - w / 2, y - h / 2, w, h, 9);
+    ctx.fillStyle = dark ? "rgba(16, 22, 32, 0.92)" : "rgba(255, 255, 255, 0.95)";
+    ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = "rgba(16, 185, 129, 0.72)";
+    ctx.stroke();
+    ctx.fillStyle = dark ? "#ebf5f2" : "#1a2633";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, x, y + 0.5);
+  }
+
+  _drawBadge(ctx, x, y, text, color, hovered) {
+    if (hovered) {
+      ctx.beginPath();
+      ctx.arc(x, y, 18, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(16, 185, 129, 0.28)";
+      ctx.fill();
+    }
+    ctx.beginPath();
+    ctx.arc(x, y, hovered ? 12.5 : 11, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.fill();
+    ctx.lineWidth = 2.2;
+    ctx.strokeStyle = "#ffffff";
+    ctx.stroke();
+
+    ctx.font = "700 10.5px 'Segoe UI', 'Microsoft YaHei UI', sans-serif";
+    ctx.fillStyle = "#ffffff";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, x, y + 0.5);
+  }
+
+  _drawRunner(ctx, lat, lon, bearingDeg, now) {
+    const [sx, sy] = this._geoToScreen(lat, lon);
+    if (!this.runnerPaused) {
+      const p = ((now / 1000) * 1.1) % 1;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 12 + p * 26, 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(34, 211, 238, ${0.42 * (1 - p)})`;
+      ctx.fill();
+    }
+    const ang = (bearingDeg * Math.PI) / 180 - Math.PI / 2;
+    const spread = (28 * Math.PI) / 180;
+    const grad = ctx.createRadialGradient(sx, sy, 4, sx, sy, 34);
+    grad.addColorStop(0, "rgba(34, 211, 238, 0.48)");
+    grad.addColorStop(1, "rgba(34, 211, 238, 0)");
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.arc(sx, sy, 34, ang - spread, ang + spread);
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.arc(sx, sy, 9.5, 0, Math.PI * 2);
+    ctx.fillStyle = this.runnerPaused ? "#f59e0b" : "#0ab8d9";
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = "#ffffff";
+    ctx.stroke();
+  }
+
+  _drawScaleBar(ctx) {
+    const [cLat] = unproject(this.x, this.y, this.zoom);
+    const mPerPx = (156543.03392 * Math.cos((cLat * Math.PI) / 180)) / Math.pow(2, this.zoom);
+    const targetM = mPerPx * 90;
+    if (targetM <= 0) return;
+    const steps = [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000];
+    const chosen = steps.find((s) => s >= targetM * 0.65) || steps[steps.length - 1];
+    const pxLen = clamp(chosen / Math.max(1e-6, mPerPx), 32, 140);
+    const label = chosen >= 1000 ? `${chosen / 1000} km` : `${chosen} m`;
+    const dark = this.style === "dark" || this.style === "satellite";
+
+    const x2 = this.width - 74;
+    const x1 = x2 - pxLen;
+    const y = this.height - 48;
+    ctx.beginPath();
+    ctx.moveTo(x1, y - 5);
+    ctx.lineTo(x1, y);
+    ctx.lineTo(x2, y);
+    ctx.lineTo(x2, y - 5);
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = dark ? "rgba(255,255,255,0.85)" : "rgba(26,36,50,0.8)";
+    ctx.stroke();
+
+    ctx.font = "700 10.5px 'Segoe UI', 'Microsoft YaHei UI', sans-serif";
+    ctx.fillStyle = dark ? "rgba(255,255,255,0.88)" : "rgba(26,36,50,0.85)";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "bottom";
+    ctx.fillText(label, (x1 + x2) / 2, y - 4);
+  }
+}
+
+/* ---------- App State & UI Controller ---------- */
+
+const appState = {
+  mode: "pin",
+  selected: null,
+  waypoints: [],
+  routePath: [],
+  totalDistanceM: 0,
+  milestones: [],
+  simMode: "idle",
+  simPhase: "idle",
+  speedKmh: 11.0,
+  loopMode: "loop",
+  snapToRoad: true,
+  naturalVariation: true,
+  followRunner: true,
+  dockCollapsed: false,
+  busy: false,
+};
+
+let map = null;
+let routeSyncSeq = 0;
+
+function showFeedback(text, warn = false) {
+  const el = $("feedback-banner");
+  el.textContent = text;
+  el.hidden = !text;
+  el.classList.toggle("warn", Boolean(warn));
+}
+
+function updateContextHint() {
+  const note = $("map-note");
+  if (appState.mode === "pin") note.textContent = "点击地图任意位置选择传送坐标";
+  else if (appState.simMode === "running") note.textContent = "模拟跑步进行中 · 可实时拖动左侧配速滑块";
+  else note.textContent = "点击地图添加跑步节点 · 拖动节点微调 · 右键删除";
+}
+
+function dockInset() {
+  return appState.dockCollapsed ? 0 : 410;
+}
+
+function setColorScheme(mode) {
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  const sysDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+  const resolved = mode === "dark" || mode === "light" ? mode : (sysDark ? "dark" : "light");
+  meta.content = mode === "dark" || mode === "light" ? mode : "light dark";
+  try {
+    if (mode === "dark" || mode === "light") localStorage.setItem("color-scheme", mode);
+    else localStorage.removeItem("color-scheme");
+  } catch (e) {}
+  return resolved;
+}
+
+function toggleColorScheme() {
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  const sysDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+  const currentlyDark = meta.content === "dark" || (meta.content !== "light" && sysDark);
+  const target = currentlyDark ? "light" : "dark";
+  const nextPref = (target === "dark") === sysDark ? "system" : target;
+  setColorScheme(nextPref);
+  api("/api/prefs", { color_scheme: nextPref }).catch(() => {});
+}
+
+function syncSliderVars(slider) {
+  slider.style.setProperty("--attr-min", slider.min || 3);
+  slider.style.setProperty("--attr-max", slider.max || 20);
+  slider.style.setProperty("--control-value", slider.value);
+}
+
+function setMode(mode) {
+  appState.mode = mode;
+  $("mode-pin-btn").classList.toggle("active", mode === "pin");
+  $("mode-pin-btn").setAttribute("aria-selected", String(mode === "pin"));
+  $("mode-run-btn").classList.toggle("active", mode === "run");
+  $("mode-run-btn").setAttribute("aria-selected", String(mode === "run"));
+  $("panel-pin").hidden = mode !== "pin";
+  $("panel-run").hidden = mode !== "run";
+  $("cta-pin").hidden = mode !== "pin";
+  $("cta-run").hidden = mode !== "run";
+  map.mode = mode;
+  updateContextHint();
+  updateControls();
+}
+
+function setMapStyle(style) {
+  if (!MAP_META[style]) return;
+  map.style = style;
+  document.querySelectorAll("[data-map-style]").forEach((btn) => {
+    btn.setAttribute("aria-pressed", String(btn.dataset.mapStyle === style));
+  });
+  const link = $("attribution-link");
+  link.textContent = MAP_META[style].credit;
+  link.href = MAP_META[style].url;
+}
+
+function selectPin(place, center = false) {
+  appState.selected = place;
+  $("pin-place-name").textContent = place.name;
+  $("pin-coords").textContent = `${place.lat.toFixed(5)}, ${place.lon.toFixed(5)}`;
+  map.marker = [place.lat, place.lon];
+  if (center) {
+    map.centerOn(place.lat, place.lon, 15, true, dockInset());
+    $("search-results").hidden = true;
+  }
+  showFeedback("");
+  updateControls();
+}
+
+function renderHistory(history) {
+  const list = $("recents-list");
+  list.replaceChildren();
+  if (!history.length) {
+    const empty = document.createElement("div");
+    empty.className = "muted-note";
+    empty.textContent = "开始定位后，常用地点会保存在这里";
+    list.append(empty);
+    return;
+  }
+  history.forEach((place, idx) => {
+    const row = document.createElement("div");
+    row.className = "recent-item";
+
+    const pick = document.createElement("button");
+    pick.className = "recent-pick";
+    pick.type = "button";
+    pick.title = place.name;
+    const title = document.createElement("strong");
+    title.textContent = place.name;
+    const coords = document.createElement("small");
+    coords.textContent = `${place.lat.toFixed(5)}, ${place.lon.toFixed(5)}`;
+    pick.append(title, coords);
+    pick.onclick = () => selectPin(place, true);
+
+    const del = document.createElement("button");
+    del.className = "icon-btn";
+    del.type = "button";
+    del.title = "删除此记录";
+    del.setAttribute("aria-label", `删除 ${place.name}`);
+    del.innerHTML = '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
+    del.onclick = async () => {
+      try {
+        const res = await api("/api/history/delete", { index: idx });
+        renderHistory(res.history);
+      } catch (e) {
+        showFeedback(e.message, true);
+      }
+    };
+    row.append(pick, del);
+    list.append(row);
+  });
+}
+
+function applyRouteData(data, fit = false) {
+  appState.waypoints = data.waypoints || [];
+  appState.routePath = data.route_path || [];
+  appState.totalDistanceM = data.total_distance_m || 0;
+  appState.milestones = data.milestones || [];
+  map.waypoints = appState.waypoints;
+  map.routePath = appState.routePath;
+  map.milestones = appState.milestones;
+  refreshRouteMetrics();
+  updateControls();
+  if (fit && appState.routePath.length) {
+    map.fitPoints(appState.routePath, dockInset());
+  }
+}
+
+async function syncRouteToBackend(fit = false, snapOverride = null) {
+  const seq = ++routeSyncSeq;
+  const snap = snapOverride === null ? appState.snapToRoad : snapOverride;
+  if (appState.waypoints.length < 2 || !snap) {
+    // Immediate local straight-line calculation before backend confirms
+    const data = await api("/api/route/set", { waypoints: appState.waypoints, snap: false });
+    if (seq === routeSyncSeq) applyRouteData(data, fit);
+    return;
+  }
+  const data = await api("/api/route/set", { waypoints: appState.waypoints, snap: true });
+  if (seq !== routeSyncSeq) return;
+  applyRouteData(data, fit);
+  if (data.warn) showFeedback(data.warn, true);
+  else showFeedback("");
+}
+
+function refreshRouteMetrics() {
+  $("route-dist").textContent = formatDistance(appState.totalDistanceM);
+  const eta = appState.totalDistanceM > 0 ? appState.totalDistanceM / Math.max(0.5, appState.speedKmh / 3.6) : 0;
+  $("route-eta").textContent = formatDuration(eta);
+  $("route-pts").textContent = String(appState.waypoints.length);
+}
+
+function updateSpeedUI(kmh, pushToBackend = true) {
+  appState.speedKmh = clamp(Number(kmh), 3.0, 20.0);
+  const slider = $("speed-slider");
+  slider.value = appState.speedKmh.toFixed(1);
+  slider.setAttribute("aria-valuetext", `${appState.speedKmh.toFixed(1)} 公里每小时`);
+  syncSliderVars(slider);
+  $("speed-label").textContent = `${appState.speedKmh.toFixed(1)} km/h`;
+  $("pace-label").textContent = formatPace(appState.speedKmh);
+  document.querySelectorAll(".speed-chip").forEach((btn) => {
+    btn.classList.toggle("active-chip", Math.abs(Number(btn.dataset.speed) - appState.speedKmh) < 0.15);
+  });
+  refreshRouteMetrics();
+  if (pushToBackend) {
+    api("/api/run/options", { speed_kmh: appState.speedKmh }).catch(() => {});
+  }
+}
+
+function applyRunTelemetry(snap, completed, remaining) {
+  const isRunning = Boolean(snap);
+  $("run-telemetry-card").hidden = !isRunning;
+  $("live-hud").hidden = !isRunning;
+  if (!snap) {
+    map.setRunnerState(false, false, null, null, 0, [], []);
+    return;
+  }
+  map.setRunnerState(true, snap.state !== "running", snap.lat, snap.lon, snap.bearing_deg, completed, remaining);
+  if (appState.followRunner && snap.state === "running") {
+    map.centerOn(snap.lat, snap.lon, null, true, dockInset());
+  }
+
+  const labelMap = { running: "● 模拟跑步中", paused: "⏸ 已暂停跑步", finished: "✓ 已到达终点" };
+  const statusText = labelMap[snap.state] || "实时跑步遥测";
+  $("run-state-badge").textContent = statusText;
+  $("run-lap-badge").textContent = `第 ${snap.lap} 圈`;
+  $("run-progress-fill").style.inlineSize = `${Math.round((snap.progress || 0) * 100)}%`;
+  $("tele-dist").textContent = formatDistance(snap.covered_distance_m);
+  $("tele-time").textContent = formatDuration(snap.elapsed_s);
+  $("tele-pace").textContent = snap.pace_text;
+  $("tele-eta").textContent = formatDuration(snap.eta_s);
+
+  $("hud-status-lbl").textContent = `${statusText} · 第 ${snap.lap} 圈`;
+  $("hud-metrics-lbl").textContent =
+    `${formatDistance(snap.covered_distance_m)} / ${formatDistance(snap.total_distance_m)} · ${snap.pace_text} · ${formatDuration(snap.elapsed_s)}`;
+
+  const paused = snap.state === "paused";
+  const finished = snap.state === "finished";
+  $("run-pause-btn").hidden = finished;
+  $("hud-pause-btn").hidden = finished;
+  const playSvg = '<polygon points="7,5 19,12 7,19" fill="currentColor" stroke="none"/>';
+  const pauseSvg = '<rect x="6.5" y="5" width="3.8" height="14" rx="1" fill="currentColor" stroke="none"/><rect x="13.7" y="5" width="3.8" height="14" rx="1" fill="currentColor" stroke="none"/>';
+  $("run-pause-icon").innerHTML = paused ? playSvg : pauseSvg;
+  $("run-pause-lbl").textContent = paused ? "继续跑步" : "暂停跑步";
+  $("hud-pause-icon").innerHTML = paused ? playSvg : pauseSvg;
+}
+
+function updateDeviceStatus(state) {
+  const dot = $("status-dot");
+  dot.className = "status-dot";
+  if (state.connected) {
+    $("device-title").textContent = `已连接 · ${state.device_name || "iPhone"}`;
+  } else if (state.driver_missing) {
+    $("device-title").textContent = "未检测到 Apple 驱动服务";
+  } else {
+    $("device-title").textContent = "未检测到 iPhone";
+  }
+
+  if (state.phase === "connecting") {
+    dot.classList.add("retrying");
+    $("device-sub").textContent = "正在建立 iOS 开发者定位隧道…";
+  } else if (state.phase === "retrying") {
+    dot.classList.add("retrying");
+    $("device-sub").textContent = "连接中断，正在自动重连…";
+  } else if (state.phase === "sending") {
+    if (state.mode === "running") {
+      dot.classList.add("running");
+      $("device-sub").textContent = "模拟跑步同步中 · 实时每秒更新";
+    } else {
+      dot.classList.add("connected");
+      $("device-sub").textContent = "模拟定位维持中 · 自动保活";
+    }
+  } else if (state.driver_missing) {
+    dot.classList.add("retrying");
+    $("device-sub").textContent = "请确认已安装 Apple Devices 或 iTunes";
+  } else if (state.connected) {
+    dot.classList.add("connected");
+    $("device-sub").textContent = "USB 就绪 · 点击开始即可模拟";
+  } else {
+    $("device-sub").textContent = "请使用数据线连接并信任此电脑";
+  }
+}
+
+function updateControls() {
+  const running = appState.simMode === "running";
+  const routeReady = appState.routePath.length >= 2 && appState.totalDistanceM >= 5;
+  map.routeEditable = !running && !appState.busy;
+  map.pinPulsing = appState.simMode === "static" && appState.simPhase === "sending";
+
+  $("pin-start-btn").disabled = appState.busy || !appState.selected;
+  $("pin-stop-btn").disabled = appState.busy;
+  $("copy-coords-btn").disabled = !appState.selected;
+  $("to-run-btn").disabled = !appState.selected || running;
+
+  $("run-start-btn").hidden = running;
+  $("run-start-btn").disabled = appState.busy || !routeReady;
+  $("run-pause-btn").hidden = !running;
+  $("run-pause-btn").disabled = appState.busy;
+  $("run-stop-btn").disabled = appState.busy;
+
+  const editable = !appState.busy && !running;
+  $("undo-wp-btn").disabled = !editable || !appState.waypoints.length;
+  $("close-loop-btn").disabled = !editable || appState.waypoints.length < 2;
+  $("clear-route-btn").disabled = !editable || !appState.waypoints.length;
+  $("import-gpx-btn").disabled = !editable;
+  $("export-gpx-btn").disabled = !routeReady;
+  $("snap-switch").disabled = !editable;
+  document.querySelectorAll(".gen-btn").forEach((b) => { b.disabled = !editable; });
+}
+
+async function pollState() {
+  try {
+    const s = await api("/api/state");
+    appState.simMode = s.mode;
+    appState.simPhase = s.phase;
+    updateDeviceStatus(s);
+    applyRunTelemetry(s.run_snapshot, s.completed_path, s.remaining_path);
+    updateControls();
+    updateContextHint();
+  } catch (e) {
+    $("device-title").textContent = "后台服务未连接";
+  }
+}
+
+async function init() {
+  map = new CanvasMap($("map-canvas"), {
+    onPick: async (lat, lon) => {
+      selectPin({ lat, lon, name: "地图选点" }, false);
+      if (appState.simMode === "static" && !appState.busy) {
+        try {
+          const res = await api("/api/pin/start", appState.selected);
+          renderHistory(res.history);
+        } catch (e) {
+          showFeedback(e.message, true);
+        }
+      }
+    },
+    onWaypointAdd: (lat, lon) => {
+      appState.waypoints.push([lat, lon]);
+      map.waypoints = appState.waypoints;
+      syncRouteToBackend(false);
+    },
+    onWaypointDrag: (idx, lat, lon, finished) => {
+      if (idx < 0 || idx >= appState.waypoints.length) return;
+      const wasClosed = appState.waypoints.length >= 3 &&
+        haversineMeters(...appState.waypoints[0], ...appState.waypoints[appState.waypoints.length - 1]) < 8;
+      appState.waypoints[idx] = [lat, lon];
+      if (wasClosed && idx === 0) appState.waypoints[appState.waypoints.length - 1] = [lat, lon];
+      if (!finished) {
+        map.waypoints = appState.waypoints;
+        map.routePath = appState.waypoints;
+        return;
+      }
+      syncRouteToBackend(false);
+    },
+    onWaypointRemove: (idx) => {
+      if (idx < 0 || idx >= appState.waypoints.length) return;
+      appState.waypoints.splice(idx, 1);
+      syncRouteToBackend(false);
+    },
+  });
+
+  // Load initial state
+  const state = await api("/api/state");
+  const prefs = state.prefs || {};
+  setColorScheme(prefs.color_scheme || "system");
+  setMapStyle(prefs.map_style || "dark");
+  appState.snapToRoad = prefs.snap_to_road !== false;
+  appState.naturalVariation = prefs.natural_variation !== false;
+  appState.followRunner = prefs.follow_runner !== false;
+  appState.loopMode = prefs.loop_mode || "loop";
+  $("snap-switch").checked = appState.snapToRoad;
+  $("natural-switch").checked = appState.naturalVariation;
+  $("follow-switch").checked = appState.followRunner;
+  document.querySelectorAll(".loop-btn").forEach((b) => {
+    const active = b.dataset.loop === appState.loopMode;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-pressed", String(active));
+  });
+  updateSpeedUI(prefs.speed_kmh || 11.0, false);
+
+  renderHistory(state.history || []);
+  if (state.history && state.history.length) {
+    const first = state.history[0];
+    map.centerOn(first.lat, first.lon, 14, false, dockInset());
+    selectPin(first, false);
+  } else {
+    map.centerOn(37.86999, 112.54371, 13, false, dockInset());
+  }
+  if (state.route_path && state.route_path.length) applyRouteData(state, false);
+  updateDeviceStatus(state);
+  updateControls();
+
+  // Wire UI Events
+  $("mode-pin-btn").onclick = () => setMode("pin");
+  $("mode-run-btn").onclick = () => setMode("run");
+  $("theme-toggle-btn").onclick = toggleColorScheme;
+
+  const setCollapsed = (collapsed) => {
+    appState.dockCollapsed = collapsed;
+    $("studio-dock").hidden = collapsed;
+    $("expand-dock-btn").hidden = !collapsed;
+    $("map-note").classList.toggle("dock-collapsed", collapsed);
+    $("live-hud").classList.toggle("dock-collapsed", collapsed);
+  };
+  $("collapse-dock-btn").onclick = () => setCollapsed(true);
+  $("expand-dock-btn").onclick = () => setCollapsed(false);
+
+  document.querySelectorAll("[data-map-style]").forEach((btn) => {
+    btn.onclick = () => {
+      const style = btn.dataset.mapStyle;
+      setMapStyle(style);
+      api("/api/prefs", { map_style: style }).catch(() => {});
+    };
+  });
+
+  $("zoom-in-btn").onclick = () => map.changeZoom(1);
+  $("zoom-out-btn").onclick = () => map.changeZoom(-1);
+  $("recenter-btn").onclick = () => {
+    if (appState.mode === "run") {
+      if (map.runnerActive && map.runnerDisplay) {
+        map.centerOn(map.runnerDisplay[0], map.runnerDisplay[1], Math.max(15, map.zoom), true, dockInset());
+        return;
+      }
+      if (appState.routePath.length) { map.fitPoints(appState.routePath, dockInset()); return; }
+    }
+    if (appState.selected) map.centerOn(appState.selected.lat, appState.selected.lon, Math.max(14, map.zoom), true, dockInset());
+  };
+
+  // Search
+  $("search-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const query = $("search-input").value.trim();
+    if (!query) return;
+    $("search-btn").disabled = true;
+    const card = $("search-results");
+    card.hidden = false;
+    card.innerHTML = '<div class="muted-note">正在搜索地点…</div>';
+    try {
+      const { places } = await api("/api/search", { query });
+      card.replaceChildren();
+      if (!places || !places.length) {
+        card.innerHTML = '<div class="muted-note">没有找到匹配的地点</div>';
+        return;
+      }
+      const head = document.createElement("div");
+      head.className = "search-res-head";
+      head.innerHTML = '<span class="metric-label">搜索结果</span>';
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "icon-btn";
+      closeBtn.innerHTML = '<svg class="icon" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>';
+      closeBtn.onclick = () => { card.hidden = true; };
+      head.append(closeBtn);
+      card.append(head);
+
+      places.forEach((p) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "search-result-btn";
+        btn.textContent = p.name;
+        btn.title = p.name;
+        btn.onclick = () => {
+          selectPin(p, true);
+          $("search-input").value = p.name;
+        };
+        card.append(btn);
+      });
+    } catch (err) {
+      card.innerHTML = '<div class="muted-note">搜索失败，请检查网络连接</div>';
+    } finally {
+      $("search-btn").disabled = false;
+    }
+  };
+
+  $("copy-coords-btn").onclick = async () => {
+    if (!appState.selected) return;
+    const text = `${appState.selected.lat.toFixed(6)}, ${appState.selected.lon.toFixed(6)}`;
+    try { await navigator.clipboard.writeText(text); } catch (e) {}
+    $("copy-coords-lbl").textContent = "已复制";
+    setTimeout(() => { $("copy-coords-lbl").textContent = "复制坐标"; }, 1400);
+  };
+
+  $("to-run-btn").onclick = () => {
+    if (!appState.selected || appState.simMode === "running") return;
+    appState.waypoints = [[appState.selected.lat, appState.selected.lon]];
+    syncRouteToBackend(false);
+    setMode("run");
+    map.centerOn(appState.selected.lat, appState.selected.lon, Math.max(15, map.zoom), true, dockInset());
+  };
+
+  // Pin Start
+  $("pin-start-btn").onclick = async () => {
+    if (!appState.selected || appState.busy) return;
+    appState.busy = true;
+    updateControls();
+    showFeedback("正在启动模拟定位…");
+    try {
+      const res = await api("/api/pin/start", appState.selected);
+      renderHistory(res.history);
+      showFeedback("");
+      await pollState();
+    } catch (e) {
+      showFeedback(`无法启动模拟定位：${e.message}`, true);
+    } finally {
+      appState.busy = false;
+      updateControls();
+    }
+  };
+
+  // Route Tools
+  $("undo-wp-btn").onclick = () => { appState.waypoints.pop(); syncRouteToBackend(false); };
+  $("close-loop-btn").onclick = () => {
+    if (appState.waypoints.length < 2) return;
+    const first = appState.waypoints[0];
+    const last = appState.waypoints[appState.waypoints.length - 1];
+    if (haversineMeters(...first, ...last) >= 8) {
+      appState.waypoints.push([...first]);
+      syncRouteToBackend(false);
+    }
+  };
+  $("clear-route-btn").onclick = () => { appState.waypoints = []; syncRouteToBackend(false); };
+  $("snap-switch").onchange = (e) => {
+    appState.snapToRoad = e.target.checked;
+    api("/api/prefs", { snap_to_road: appState.snapToRoad }).catch(() => {});
+    if (appState.waypoints.length >= 2) syncRouteToBackend(false);
+  };
+
+  document.querySelectorAll(".gen-btn").forEach((btn) => {
+    btn.onclick = async () => {
+      if (appState.simMode === "running") return;
+      const dist = Number(btn.dataset.dist);
+      const kind = btn.dataset.kind;
+      const [lat, lon] = appState.waypoints[0] ||
+        (appState.selected ? [appState.selected.lat, appState.selected.lon] : unproject(map.x, map.y, map.zoom));
+      showFeedback(kind === "oval" ? "正在生成标准操场跑道…" : `正在沿街道生成 ${formatDistance(dist)} 环线…`);
+      try {
+        const res = await api("/api/route/generate", { lat, lon, distance_m: dist, kind });
+        applyRouteData(res, true);
+        if (kind === "oval") showFeedback(`已生成 ${formatDistance(res.total_distance_m)} 操场跑道`);
+        else showFeedback(
+          res.snapped ? `已生成贴合道路环线（${formatDistance(res.total_distance_m)}）`
+                      : `离线模式：已生成几何环线（${formatDistance(res.total_distance_m)}）`,
+          !res.snapped
+        );
+      } catch (e) {
+        showFeedback(`环线生成失败：${e.message}`, true);
+      }
+    };
+  });
+
+  // GPX Import / Export (supports native pywebview dialog or HTML5 fallback)
+  $("import-gpx-btn").onclick = async () => {
+    if (window.pywebview?.api?.open_gpx_dialog) {
+      try {
+        const res = await window.pywebview.api.open_gpx_dialog();
+        if (res) {
+          applyRouteData(res, true);
+          showFeedback(`已导入 GPX 路线（${formatDistance(res.total_distance_m)}）`);
+        }
+      } catch (e) {
+        showFeedback(`GPX 导入失败：${e}`, true);
+      }
+      return;
+    }
+    $("gpx-file-input").click();
+  };
+
+  $("gpx-file-input").onchange = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    e.target.value = "";
+    try {
+      const text = await file.text();
+      const res = await api("/api/route/import_gpx", { gpx_text: text });
+      applyRouteData(res, true);
+      showFeedback(`已导入 GPX 路线（${formatDistance(res.total_distance_m)}）`);
+    } catch (err) {
+      showFeedback(`GPX 导入失败：${err.message}`, true);
+    }
+  };
+
+  $("export-gpx-btn").onclick = async () => {
+    try {
+      const { filename, gpx_text } = await api("/api/route/export_gpx", {});
+      if (window.pywebview?.api?.save_gpx_dialog) {
+        const res = await window.pywebview.api.save_gpx_dialog(gpx_text);
+        if (res?.saved) showFeedback("GPX 路线已导出");
+        return;
+      }
+      const blob = new Blob([gpx_text], { type: "application/gpx+xml" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename || "xingtu-run.gpx";
+      a.click();
+      URL.revokeObjectURL(url);
+      showFeedback("GPX 路线已导出");
+    } catch (e) {
+      showFeedback(`导出失败：${e.message}`, true);
+    }
+  };
+
+  // Pace & Physics
+  $("speed-slider").oninput = (e) => updateSpeedUI(e.target.value, true);
+  document.querySelectorAll(".speed-chip").forEach((btn) => {
+    btn.onclick = () => updateSpeedUI(btn.dataset.speed, true);
+  });
+  document.querySelectorAll(".loop-btn").forEach((btn) => {
+    btn.onclick = () => {
+      appState.loopMode = btn.dataset.loop;
+      document.querySelectorAll(".loop-btn").forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", String(active));
+      });
+      api("/api/run/options", { loop_mode: appState.loopMode }).catch(() => {});
+    };
+  });
+  $("natural-switch").onchange = (e) => {
+    appState.naturalVariation = e.target.checked;
+    api("/api/run/options", { natural_variation: appState.naturalVariation }).catch(() => {});
+  };
+  $("follow-switch").onchange = (e) => {
+    appState.followRunner = e.target.checked;
+    api("/api/prefs", { follow_runner: appState.followRunner }).catch(() => {});
+  };
+
+  // Run Start / Pause / Stop
+  $("run-start-btn").onclick = async () => {
+    if (appState.busy) return;
+    appState.busy = true;
+    updateControls();
+    showFeedback("正在启动模拟跑步…");
+    try {
+      await api("/api/run/start", {
+        speed_kmh: appState.speedKmh,
+        loop_mode: appState.loopMode,
+        natural_variation: appState.naturalVariation,
+      });
+      showFeedback("");
+      await pollState();
+    } catch (e) {
+      showFeedback(`无法启动模拟跑步：${e.message}`, true);
+    } finally {
+      appState.busy = false;
+      updateControls();
+    }
+  };
+
+  const togglePause = async () => {
+    const paused = $("run-pause-lbl").textContent.includes("继续");
+    try {
+      await api(paused ? "/api/run/resume" : "/api/run/pause", {});
+      await pollState();
+    } catch (e) {
+      showFeedback(e.message, true);
+    }
+  };
+  $("run-pause-btn").onclick = togglePause;
+  $("hud-pause-btn").onclick = togglePause;
+
+  const stopAll = async () => {
+    if (appState.busy) return;
+    appState.busy = true;
+    updateControls();
+    showFeedback("正在停止模拟并恢复真实定位…");
+    try {
+      const res = await api("/api/stop", {});
+      showFeedback(
+        res.cleared ? "已恢复 iPhone 真实定位" : "已停止模拟；若手机定位未恢复请重启 iPhone",
+        !res.cleared
+      );
+      await pollState();
+    } catch (e) {
+      showFeedback(e.message, true);
+    } finally {
+      appState.busy = false;
+      updateControls();
+    }
+  };
+  $("pin-stop-btn").onclick = stopAll;
+  $("run-stop-btn").onclick = stopAll;
+  $("hud-stop-btn").onclick = stopAll;
+
+  setInterval(pollState, 900);
+}
+
+init();

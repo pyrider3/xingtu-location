@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -17,13 +19,22 @@ from routing import RouteTrack, RunSnapshot, RunnerPhysics
 
 APP_DIR = Path(__file__).resolve().parent
 WORKER_SCRIPT = APP_DIR / "ios_worker.py"
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _subprocess_kwargs() -> dict:
+    return {"creationflags": _CREATE_NO_WINDOW} if sys.platform == "win32" else {}
 
 
 def _resolve_tool() -> Path | None:
     env_tool = os.environ.get("PYMOBILEDEVICE3")
+    exe_suffix = ".exe" if sys.platform == "win32" else ""
     candidates = [
         Path(env_tool) if env_tool else None,
+        APP_DIR / f".venv/Scripts/pymobiledevice3{exe_suffix}",
         APP_DIR / ".venv/bin/pymobiledevice3",
+        APP_DIR.parent / f".venv/Scripts/pymobiledevice3{exe_suffix}",
+        APP_DIR.parent / ".venv/bin/pymobiledevice3",
         APP_DIR.parent.parent / "work/ios-location-env/bin/pymobiledevice3",
     ]
     for candidate in candidates:
@@ -34,10 +45,15 @@ def _resolve_tool() -> Path | None:
 
 
 def _resolve_env_python() -> Path | None:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable)
     env_py = os.environ.get("XINGTU_ENV_PYTHON")
     candidates = [
         Path(env_py) if env_py else None,
+        APP_DIR / ".venv/Scripts/python.exe",
         APP_DIR / ".venv/bin/python3",
+        APP_DIR.parent / ".venv/Scripts/python.exe",
+        APP_DIR.parent / ".venv/bin/python3",
         APP_DIR.parent.parent / "work/ios-location-env/bin/python3",
     ]
     for candidate in candidates:
@@ -45,33 +61,80 @@ def _resolve_env_python() -> Path | None:
             return candidate
     tool = _resolve_tool()
     if tool is not None:
-        sibling_py = tool.parent / "python3"
-        if sibling_py.is_file():
-            return sibling_py
-    return Path(sys.executable) if sys.executable else None
+        for name in ("python.exe", "python3", "python"):
+            sibling_py = tool.parent / name
+            if sibling_py.is_file():
+                return sibling_py
+    try:
+        import pymobiledevice3  # noqa: F401
+        if sys.executable:
+            return Path(sys.executable)
+    except ImportError:
+        pass
+    return None
 
 
 ENV_PYTHON = _resolve_env_python()
 TOOL = _resolve_tool()
 
 
+def probe_device_detail() -> tuple[bool, str, bool]:
+    """Return (connected, device_name, driver_missing) across Linux and Windows."""
+    idevice_id = shutil.which("idevice_id")
+    if idevice_id:
+        try:
+            result = subprocess.run(
+                [idevice_id, "-l"], capture_output=True, text=True, timeout=4, **_subprocess_kwargs(),
+            )
+            udids = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+            if not udids:
+                return False, "", False
+            name = ""
+            ideviceinfo = shutil.which("ideviceinfo")
+            if ideviceinfo:
+                try:
+                    info = subprocess.run(
+                        [ideviceinfo, "-u", udids[0], "-k", "DeviceName"],
+                        capture_output=True, text=True, timeout=3, **_subprocess_kwargs(),
+                    )
+                    name = info.stdout.strip()
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            return True, name or "iPhone", False
+        except (OSError, subprocess.TimeoutExpired):
+            return False, "", False
+
+    # Pure-Python usbmux probe (Windows & environments without libimobiledevice CLI tools)
+    try:
+        from ios_worker import probe_usbmux_device
+
+        info = asyncio.run(probe_usbmux_device())
+        return bool(info.get("connected")), str(info.get("name", "")), bool(info.get("driver_missing"))
+    except ImportError:
+        pass
+    except Exception:
+        return False, "", False
+
+    env_python = _resolve_env_python()
+    if env_python is not None and WORKER_SCRIPT.is_file():
+        try:
+            res = subprocess.run(
+                [str(env_python), str(WORKER_SCRIPT), "--probe-once"],
+                capture_output=True, text=True, timeout=6, **_subprocess_kwargs(),
+            )
+            line = res.stdout.strip().splitlines()[-1] if res.stdout.strip() else ""
+            if line:
+                info = json.loads(line)
+                return bool(info.get("connected")), str(info.get("name", "")), bool(info.get("driver_missing"))
+        except Exception:
+            pass
+    return False, "", False
+
+
 def probe_device() -> tuple[bool, str]:
     """Return (connected, device_name) for the first attached USB iPhone."""
-    result = subprocess.run(
-        ["idevice_id", "-l"], capture_output=True, text=True, timeout=4,
-    )
-    udids = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-    if not udids:
-        return False, ""
-    try:
-        info = subprocess.run(
-            ["ideviceinfo", "-u", udids[0], "-k", "DeviceName"],
-            capture_output=True, text=True, timeout=3,
-        )
-        name = info.stdout.strip()
-    except (OSError, subprocess.TimeoutExpired):
-        name = ""
-    return True, name or "iPhone"
+    connected, name, _ = probe_device_detail()
+    return connected, name
 
 
 def device_connected() -> bool:
@@ -118,20 +181,27 @@ class LocationSimulation:
         if cb is not None:
             cb()
 
-    def _ensure_worker(self) -> subprocess.Popen[str]:
+    def _worker_cmd(self) -> list[str]:
+        if getattr(sys, "frozen", False):
+            return [sys.executable, "--ios-worker"]
         env_python = _resolve_env_python()
         if env_python is None or not env_python.is_file() or not WORKER_SCRIPT.is_file():
-            raise RuntimeError("找不到 iPhone 定位运行环境")
+            raise RuntimeError("找不到 iPhone 定位运行环境（请安装 pymobiledevice3）")
+        return [str(env_python), str(WORKER_SCRIPT)]
+
+    def _ensure_worker(self) -> subprocess.Popen[str]:
+        cmd = self._worker_cmd()
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
                 return self._proc
             proc = subprocess.Popen(
-                [str(env_python), str(WORKER_SCRIPT)],
+                cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
                 bufsize=1,
+                **_subprocess_kwargs(),
             )
             self._proc = proc
             self._reader_thread = threading.Thread(
@@ -180,7 +250,6 @@ class LocationSimulation:
             proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
             proc.stdin.flush()
         except OSError:
-            # Worker died unexpectedly; respawn once.
             with self._lock:
                 self._proc = None
             proc = self._ensure_worker()
@@ -210,15 +279,22 @@ class LocationSimulation:
         self._send_cmd({"cmd": "set", "lat": float(latitude), "lon": float(longitude)})
 
     def _write_static_gpx(self, latitude: float, longitude: float) -> None:
-        route = APP_DIR / "route.gpx"
+        route = (
+            Path(tempfile.gettempdir()) / "xingtu-route.gpx"
+            if (getattr(sys, "frozen", False) or sys.platform == "win32")
+            else APP_DIR / "route.gpx"
+        )
         start = datetime(2026, 1, 1, tzinfo=timezone.utc)
-        with route.with_suffix(".tmp").open("w", encoding="utf-8") as file:
-            file.write("<gpx><trk><trkseg>")
-            for offset in range(0, 86401, 5):
-                stamp = (start + timedelta(seconds=offset)).isoformat()
-                file.write(f'<trkpt lat="{latitude}" lon="{longitude}"><time>{stamp}</time></trkpt>')
-            file.write("</trkseg></trk></gpx>")
-        route.with_suffix(".tmp").replace(route)
+        try:
+            with route.with_suffix(".tmp").open("w", encoding="utf-8") as file:
+                file.write("<gpx><trk><trkseg>")
+                for offset in range(0, 86401, 5):
+                    stamp = (start + timedelta(seconds=offset)).isoformat()
+                    file.write(f'<trkpt lat="{latitude}" lon="{longitude}"><time>{stamp}</time></trkpt>')
+                file.write("</trkseg></trk></gpx>")
+            route.with_suffix(".tmp").replace(route)
+        except OSError:
+            pass
 
     def start_run(
         self,
@@ -261,7 +337,6 @@ class LocationSimulation:
         return snap
 
     def _run_loop(self, runner: RunnerPhysics) -> None:
-        # Wait briefly for initial tunnel handshake so distance doesn't advance before device locks in.
         self._first_sent_event.wait(timeout=12.0)
         last_time = time.monotonic()
         while not self._run_cancel.wait(1.0):
@@ -269,7 +344,6 @@ class LocationSimulation:
             dt = now - last_time
             last_time = now
             if self.phase == "retrying":
-                # Hold position cleanly while reconnecting USB/tunnel.
                 continue
             snap = runner.step(dt)
             try:
@@ -326,13 +400,23 @@ class LocationSimulation:
         except Exception:
             pass
 
-        # Fallback one-shot CLI clear if bridge timed out.
+        # Fallback one-shot clear if persistent worker timed out.
+        if getattr(sys, "frozen", False):
+            try:
+                result = subprocess.run(
+                    [sys.executable, "--ios-worker", "--clear-once"],
+                    capture_output=True, timeout=14, **_subprocess_kwargs(),
+                )
+                return result.returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                return False
+
         tool = _resolve_tool()
         if tool is not None and tool.is_file():
             try:
                 result = subprocess.run(
                     [str(tool), "developer", "dvt", "simulate-location", "clear", "--userspace"],
-                    capture_output=True, timeout=14,
+                    capture_output=True, timeout=14, **_subprocess_kwargs(),
                 )
                 return result.returncode == 0
             except (OSError, subprocess.TimeoutExpired):
