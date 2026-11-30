@@ -17,6 +17,8 @@ from pymobiledevice3.services.dvt.instruments.location_simulation import Locatio
 
 
 def emit(payload: dict[str, Any]) -> None:
+    if sys.stdout is None:
+        return
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
     sys.stdout.flush()
 

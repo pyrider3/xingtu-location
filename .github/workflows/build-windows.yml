@@ -44,9 +44,29 @@ jobs:
           pyinstaller --noconfirm --clean windows/星图定位.spec
 
       - name: Smoke test frozen executable
+        shell: pwsh
         run: |
-          $p = Start-Process -FilePath "dist\星图定位\星图定位.exe" -ArgumentList "--ios-worker","--probe-once" -NoNewWindow -Wait -PassThru
-          if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+          $exe = "dist\星图定位\星图定位.exe"
+          $p = Start-Process -FilePath $exe -ArgumentList "--ios-worker","--probe-once" -RedirectStandardOutput "smoke_probe.json" -RedirectStandardError "smoke_probe.err" -PassThru
+          if (-not $p.WaitForExit(25000)) {
+            $p | Stop-Process -Force
+            throw "Probe smoke test timed out"
+          }
+          Get-Content "smoke_probe.json"
+          if ($p.ExitCode -ne 0) {
+            Get-Content "smoke_probe.err"
+            exit $p.ExitCode
+          }
+          $srv = Start-Process -FilePath $exe -ArgumentList "--server-only","--port=18945" -PassThru
+          try {
+            Start-Sleep -Seconds 2
+            $resp = Invoke-WebRequest -Uri "http://127.0.0.1:18945/api/state" -TimeoutSec 5
+            if ($resp.StatusCode -ne 200) { throw "Unexpected status $($resp.StatusCode)" }
+            Write-Host "Frozen server /api/state OK:" $resp.Content.Substring(0, [Math]::Min(180, $resp.Content.Length))
+          } finally {
+            if (-not $srv.HasExited) { $srv | Stop-Process -Force }
+            Remove-Item -Force -ErrorAction SilentlyContinue "smoke_probe.json","smoke_probe.err"
+          }
 
       - name: Package portable zip
         shell: pwsh

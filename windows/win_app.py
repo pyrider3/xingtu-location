@@ -10,6 +10,12 @@ import threading
 import webbrowser
 from pathlib import Path
 
+# PyInstaller console=False sets sys.stdout/sys.stderr to None when not piped.
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
 BASE_DIR = (
     Path(getattr(sys, "_MEIPASS"))
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS")
