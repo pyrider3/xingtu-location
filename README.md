@@ -17,8 +17,8 @@
 
 ## Windows 版安装与使用
 
-### 方式一：下载 GitHub Actions 自动构建的便携版
-前往本仓库的 **Actions**（或 Releases）下载最新生成的 `XingtuLocation-Windows-x64.zip`，解压后直接双击运行 `星图定位.exe`。
+### 方式一：直接下载 GitHub Releases 便携版
+前往本仓库的 [Releases](https://github.com/pyrider3/xingtu-location/releases) 下载 `XingtuLocation-Windows-x64.zip`，解压后进入 `星图定位` 目录双击运行 `星图定位.exe`。
 
 ### 方式二：从源码运行或自行打包
 1. 提前安装 **Apple Devices**（Microsoft Store）或 **iTunes**（用于提供 Apple 移动设备 USB 驱动与 `usbmuxd` 服务）。
