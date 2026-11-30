@@ -1,81 +1,360 @@
-from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
-import json,subprocess,os,signal,threading,time,shutil,tempfile
-from datetime import datetime,timedelta,timezone
+"""Manage iPhone location & running simulation through a persistent pymobiledevice3 worker."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-D=Path(__file__).resolve().parent
-TOOL=Path(os.environ.get('PYMOBILEDEVICE3', str(D/'.venv/bin/pymobiledevice3')))
-ROUTE=Path(tempfile.gettempdir()) / ('xingtu-location-' + str(os.getuid()) + '.gpx')
-state={'process':None,'location':None,'log':[],'active':False,'phase':'idle','last_sent':None}; lock=threading.Lock()
-cancel=None
+from typing import Callable
 
-def stop():
- global cancel
- if cancel: cancel.set()
- p=state['process']
- if p and p.poll() is None:
-  p.terminate()
-  try:p.wait(timeout=4)
-  except subprocess.TimeoutExpired:p.kill();p.wait()
- state.update(process=None,active=False,phase='idle')
- cancel=None
+from routing import RouteTrack, RunSnapshot, RunnerPhysics
 
-def supervise(event, lat, lon):
- while not event.is_set():
-  state['phase']='connecting'
-  try:
-   p=subprocess.Popen([str(TOOL),'-v','developer','dvt','simulate-location','play','--userspace',str(ROUTE)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,bufsize=1)
-   state['process']=p
-   for line in p.stdout:
-    if event.is_set(): break
-    line=line.strip(); state['log'].append(line); state['log'][:]=state['log'][-20:]
-    if 'waiting for 5.000s' in line:
-     state['phase']='sending';state['last_sent']=time.time()
-   p.wait()
-  except Exception as e: state['log'].append(str(e))
-  if not event.is_set():
-   state['phase']='retrying'
-   event.wait(5)
+APP_DIR = Path(__file__).resolve().parent
+WORKER_SCRIPT = APP_DIR / "ios_worker.py"
 
-class Handler(BaseHTTPRequestHandler):
- def log_message(self,*args): pass
- def send(self,obj,code=200):
-  data=json.dumps(obj,ensure_ascii=False).encode();self.send_response(code);self.send_header('Content-Type','application/json');self.end_headers();self.wfile.write(data)
- def do_GET(self):
-  if self.path=='/':
-   data=(D/'index.html').read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.end_headers();self.wfile.write(data);return
-  if self.path=='/status':
-   p=state['process']; connected=subprocess.run(['idevice_id','-l'],capture_output=True,text=True,timeout=5).stdout.strip()!=''
-   self.send({'connected':connected,'running':state['active'],'phase':state['phase'],'last_sent':state['last_sent'],'location':state['location'],'log':state['log'][-5:]});return
-  self.send({},404)
- def do_POST(self):
-  if self.headers.get('Origin') not in (None,'http://127.0.0.1:8765','http://localhost:8765'):return self.send({'error':'请求来源不允许'},403)
-  global cancel
-  try:
-   body=json.loads(self.rfile.read(int(self.headers.get('Content-Length',0))) or b'{}')
-   with lock:
-    if self.path=='/set':
-     lat=float(body['lat']);lon=float(body['lon'])
-     if not (-90<=lat<=90 and -180<=lon<=180):raise ValueError('坐标超出范围')
-     stop(); t=datetime(2026,1,1,tzinfo=timezone.utc)
-     pts=''.join(f'<trkpt lat="{lat}" lon="{lon}"><time>{(t+timedelta(seconds=5*i)).isoformat()}</time></trkpt>' for i in range(17281))
-     ROUTE.write_text('<gpx><trk><trkseg>'+pts+'</trkseg></trk></gpx>')
-     cancel=threading.Event()
-     state.update(process=None,location={'lat':lat,'lon':lon},log=[],active=True,phase='connecting',last_sent=None)
-     threading.Thread(target=supervise,args=(cancel,lat,lon),daemon=True).start();self.send({'ok':True})
-    elif self.path=='/stop':
-     stop();state['location']=None
-     try:
-      result=subprocess.run([str(TOOL),'developer','dvt','simulate-location','clear','--userspace'],capture_output=True,timeout=12)
-      self.send({'ok':True,'cleared':result.returncode == 0})
-     except Exception: self.send({'ok':True,'cleared':False})
-    elif self.path=='/shutdown':
-     stop();state['location']=None
-     try:
-      result=subprocess.run([str(TOOL),'developer','dvt','simulate-location','clear','--userspace'],capture_output=True,timeout=12)
-      cleared=result.returncode == 0
-     except Exception: cleared=False
-     self.send({'ok':True,'cleared':cleared})
-     threading.Thread(target=self.server.shutdown,daemon=True).start()
-    else:self.send({},404)
-  except Exception as e:self.send({'error':str(e)},400)
-if __name__=='__main__':ThreadingHTTPServer(('127.0.0.1',8765),Handler).serve_forever()
+
+def _resolve_tool() -> Path | None:
+    env_tool = os.environ.get("PYMOBILEDEVICE3")
+    candidates = [
+        Path(env_tool) if env_tool else None,
+        APP_DIR / ".venv/bin/pymobiledevice3",
+        APP_DIR.parent.parent / "work/ios-location-env/bin/pymobiledevice3",
+    ]
+    for candidate in candidates:
+        if candidate is not None and candidate.is_file():
+            return candidate
+    which_tool = shutil.which("pymobiledevice3")
+    return Path(which_tool) if which_tool else None
+
+
+def _resolve_env_python() -> Path | None:
+    env_py = os.environ.get("XINGTU_ENV_PYTHON")
+    candidates = [
+        Path(env_py) if env_py else None,
+        APP_DIR / ".venv/bin/python3",
+        APP_DIR.parent.parent / "work/ios-location-env/bin/python3",
+    ]
+    for candidate in candidates:
+        if candidate is not None and candidate.is_file():
+            return candidate
+    tool = _resolve_tool()
+    if tool is not None:
+        sibling_py = tool.parent / "python3"
+        if sibling_py.is_file():
+            return sibling_py
+    return Path(sys.executable) if sys.executable else None
+
+
+ENV_PYTHON = _resolve_env_python()
+TOOL = _resolve_tool()
+
+
+def probe_device() -> tuple[bool, str]:
+    """Return (connected, device_name) for the first attached USB iPhone."""
+    result = subprocess.run(
+        ["idevice_id", "-l"], capture_output=True, text=True, timeout=4,
+    )
+    udids = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if not udids:
+        return False, ""
+    try:
+        info = subprocess.run(
+            ["ideviceinfo", "-u", udids[0], "-k", "DeviceName"],
+            capture_output=True, text=True, timeout=3,
+        )
+        name = info.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        name = ""
+    return True, name or "iPhone"
+
+
+def device_connected() -> bool:
+    connected, _ = probe_device()
+    return connected
+
+
+class LocationSimulation:
+    """Controls static location pinning and live simulated running on iOS 17+."""
+
+    def __init__(
+        self,
+        on_state_change: Callable[[], None] | None = None,
+        on_run_tick: Callable[[RunSnapshot], None] | None = None,
+    ):
+        self.phase = "idle"  # "idle" | "connecting" | "sending" | "retrying"
+        self.mode = "idle"   # "idle" | "static" | "running"
+        self.last_detail = ""
+        self.on_state_change = on_state_change
+        self.on_run_tick = on_run_tick
+
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._reader_thread: threading.Thread | None = None
+        self._run_thread: threading.Thread | None = None
+        self._run_cancel = threading.Event()
+        self._clear_event = threading.Event()
+        self._clear_ok = False
+        self._first_sent_event = threading.Event()
+        self._runner: RunnerPhysics | None = None
+        self._closed = False
+
+    @property
+    def runner(self) -> RunnerPhysics | None:
+        return self._runner
+
+    @property
+    def run_snapshot(self) -> RunSnapshot | None:
+        runner = self._runner
+        return runner.current if runner is not None else None
+
+    def _notify_state(self) -> None:
+        cb = self.on_state_change
+        if cb is not None:
+            cb()
+
+    def _ensure_worker(self) -> subprocess.Popen[str]:
+        env_python = _resolve_env_python()
+        if env_python is None or not env_python.is_file() or not WORKER_SCRIPT.is_file():
+            raise RuntimeError("找不到 iPhone 定位运行环境")
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return self._proc
+            proc = subprocess.Popen(
+                [str(env_python), str(WORKER_SCRIPT)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            self._proc = proc
+            self._reader_thread = threading.Thread(
+                target=self._read_worker, args=(proc,), daemon=True, name="ios-worker-events"
+            )
+            self._reader_thread.start()
+            return proc
+
+    def _read_worker(self, proc: subprocess.Popen[str]) -> None:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            event = msg.get("event")
+            if event == "phase":
+                phase = msg.get("phase", "idle")
+                detail = msg.get("detail", "")
+                if self.mode != "idle":
+                    self.phase = phase
+                    self.last_detail = detail
+                    self._notify_state()
+            elif event == "sent":
+                if self.mode != "idle":
+                    self.phase = "sending"
+                    self.last_detail = ""
+                    self._first_sent_event.set()
+                    self._notify_state()
+            elif event == "cleared":
+                self._clear_ok = bool(msg.get("ok"))
+                self.last_detail = msg.get("detail", "")
+                self._clear_event.set()
+        if not self._closed and self.mode != "idle":
+            self.phase = "retrying"
+            self._notify_state()
+
+    def _send_cmd(self, payload: dict) -> None:
+        proc = self._ensure_worker()
+        if proc.stdin is None:
+            raise RuntimeError("定位通道不可用")
+        try:
+            proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
+        except OSError:
+            # Worker died unexpectedly; respawn once.
+            with self._lock:
+                self._proc = None
+            proc = self._ensure_worker()
+            assert proc.stdin is not None
+            proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
+
+    def _stop_runner_thread(self) -> None:
+        self._run_cancel.set()
+        thread = self._run_thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=3.0)
+        self._run_thread = None
+        self._runner = None
+
+    def start(self, latitude: float, longitude: float) -> None:
+        """Start or update static location simulation."""
+        if not (-90.0 <= latitude <= 90.0 and -180.0 <= longitude <= 180.0):
+            raise ValueError("坐标超出范围")
+        self._stop_runner_thread()
+        self._write_static_gpx(latitude, longitude)
+        was_sending = self.phase == "sending" and self.mode != "idle"
+        self.mode = "static"
+        self.phase = "sending" if was_sending else "connecting"
+        self.last_detail = ""
+        self._notify_state()
+        self._send_cmd({"cmd": "set", "lat": float(latitude), "lon": float(longitude)})
+
+    def _write_static_gpx(self, latitude: float, longitude: float) -> None:
+        route = APP_DIR / "route.gpx"
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        with route.with_suffix(".tmp").open("w", encoding="utf-8") as file:
+            file.write("<gpx><trk><trkseg>")
+            for offset in range(0, 86401, 5):
+                stamp = (start + timedelta(seconds=offset)).isoformat()
+                file.write(f'<trkpt lat="{latitude}" lon="{longitude}"><time>{stamp}</time></trkpt>')
+            file.write("</trkseg></trk></gpx>")
+        route.with_suffix(".tmp").replace(route)
+
+    def start_run(
+        self,
+        track: RouteTrack,
+        speed_kmh: float = 10.0,
+        loop_mode: str = "loop",
+        natural_variation: bool = True,
+    ) -> RunSnapshot:
+        """Start live simulated running along track."""
+        if not track.valid_for_run:
+            raise ValueError("请先绘制或生成至少包含 2 个有效点的跑步路线")
+        self._stop_runner_thread()
+        runner = RunnerPhysics(
+            track=track,
+            speed_kmh=speed_kmh,
+            loop_mode=loop_mode,
+            natural_variation=natural_variation,
+        )
+        self._runner = runner
+        self._run_cancel.clear()
+        was_sending = self.phase == "sending" and self.mode != "idle"
+        if not was_sending:
+            self._first_sent_event.clear()
+        else:
+            self._first_sent_event.set()
+        self.mode = "running"
+        self.phase = "sending" if was_sending else "connecting"
+        self.last_detail = ""
+        self._notify_state()
+
+        snap = runner.current
+        self._send_cmd({"cmd": "set", "lat": snap.lat, "lon": snap.lon})
+        if self.on_run_tick is not None:
+            self.on_run_tick(snap)
+
+        self._run_thread = threading.Thread(
+            target=self._run_loop, args=(runner,), daemon=True, name="runner-sim-loop"
+        )
+        self._run_thread.start()
+        return snap
+
+    def _run_loop(self, runner: RunnerPhysics) -> None:
+        # Wait briefly for initial tunnel handshake so distance doesn't advance before device locks in.
+        self._first_sent_event.wait(timeout=12.0)
+        last_time = time.monotonic()
+        while not self._run_cancel.wait(1.0):
+            now = time.monotonic()
+            dt = now - last_time
+            last_time = now
+            if self.phase == "retrying":
+                # Hold position cleanly while reconnecting USB/tunnel.
+                continue
+            snap = runner.step(dt)
+            try:
+                self._send_cmd({"cmd": "set", "lat": snap.lat, "lon": snap.lon})
+            except OSError:
+                pass
+            if self.on_run_tick is not None:
+                self.on_run_tick(snap)
+
+    def pause_run(self) -> RunSnapshot | None:
+        if self._runner is None:
+            return None
+        snap = self._runner.pause()
+        if self.on_run_tick is not None:
+            self.on_run_tick(snap)
+        self._notify_state()
+        return snap
+
+    def resume_run(self) -> RunSnapshot | None:
+        if self._runner is None:
+            return None
+        snap = self._runner.resume()
+        if self.on_run_tick is not None:
+            self.on_run_tick(snap)
+        self._notify_state()
+        return snap
+
+    def set_run_speed(self, speed_kmh: float) -> None:
+        if self._runner is not None:
+            self._runner.set_speed(speed_kmh)
+
+    def set_run_loop_mode(self, loop_mode: str) -> None:
+        if self._runner is not None:
+            self._runner.set_loop_mode(loop_mode)
+
+    def set_natural_variation(self, enabled: bool) -> None:
+        if self._runner is not None:
+            self._runner.set_natural_variation(enabled)
+
+    def restore(self) -> bool:
+        """Stop simulation and restore the device's real GPS location."""
+        self._stop_runner_thread()
+        self.mode = "idle"
+        self.phase = "idle"
+        self.last_detail = ""
+        self._notify_state()
+
+        self._clear_event.clear()
+        self._clear_ok = False
+        try:
+            self._send_cmd({"cmd": "clear"})
+            if self._clear_event.wait(timeout=14.0):
+                return self._clear_ok
+        except Exception:
+            pass
+
+        # Fallback one-shot CLI clear if bridge timed out.
+        tool = _resolve_tool()
+        if tool is not None and tool.is_file():
+            try:
+                result = subprocess.run(
+                    [str(tool), "developer", "dvt", "simulate-location", "clear", "--userspace"],
+                    capture_output=True, timeout=14,
+                )
+                return result.returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                return False
+        return False
+
+    def shutdown(self) -> None:
+        self._closed = True
+        self._stop_runner_thread()
+        with self._lock:
+            proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.write('{"cmd":"quit"}\n')
+                    proc.stdin.flush()
+                proc.wait(timeout=2.5)
+            except Exception:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    proc.kill()
+        with self._lock:
+            self._proc = None

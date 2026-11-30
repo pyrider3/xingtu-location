@@ -1,10 +1,21 @@
 # 星图定位
 
-Linux 桌面端 iPhone 模拟定位工具。在地图上选点或搜索地点，应用每 5 秒更新模拟位置；连接中断后自动重试。关闭窗口时停止后台并尝试恢复真实定位。
+Linux 桌面端 iPhone 模拟定位与模拟跑步工具（GTK 4 + Libadwaita 原生界面）。
+
+## 功能特性
+
+- **定点传送**：地图点击或地点搜索（Nominatim）快速定位，一键将 iPhone 虚拟定位到目标坐标；支持常用地点记录与坐标复制。
+- **模拟跑步**：
+  - 地图自由点击绘制节点、拖拽节点微调、右键删除节点、闭合回路；
+  - 支持通过 OSRM 步行路网**贴合真实道路/步道**（离线时自动回退直线）；
+  - **一键生成周边跑道**（`400m操场` 标准跑道及 `1 / 3 / 5 / 10 km` 街道环线）；
+  - 支持 **GPX 轨迹导入与导出**；
+  - **实时配速与拟真控制**：速度滑块（`3.0 – 20.0 km/h`）与配速预设实时生效，支持**单程到达 / 环形循环 / 往返折返**、拟真步频与 GPS 微波动、视角跟随与即时暂停/继续。
+- **全新工作室 UI**：全屏地图搭配悬浮圆角控制坞，支持**深色 / 浅色**界面及 **暗夜 / 极简 / 标准 / 卫星** 四种地图样式，并在设备断线时自动重连、关闭时自动恢复真实定位。
 
 ## 安装与启动
 
-需要 Linux、Python 3、GTK 3、WebKit2GTK 4.1、PyGObject、usbmuxd 和 libimobiledevice 工具，以及已解锁并信任电脑的 iPhone。iOS 16 及以上需开启开发者模式。地图和搜索需要联网。
+需要 Linux、Python 3、GTK 4、Libadwaita、PyGObject、PangoCairo、Pillow、usbmuxd 和 libimobiledevice 工具，以及已解锁并信任电脑的 iPhone（iOS 16+ 需开启开发者模式）。
 
 ```sh
 python3 -m venv .venv
@@ -12,10 +23,15 @@ python3 -m venv .venv
 ./启动.sh
 ```
 
-在 Arch Linux 上，系统依赖可通过 `sudo pacman -S python-gobject gtk3 webkit2gtk-4.1 usbmuxd libimobiledevice` 安装。其他发行版的包名可能不同。
+在 Arch Linux 上，系统依赖可通过以下命令安装：
 
-连接手机，在地图点击或搜索目的地，然后点击“开始模拟定位”。iOS 版本及应用的定位策略会影响效果，请在手机地图中确认。停止时若无法确认真实定位恢复，请重启 iPhone。
+```sh
+sudo pacman -S python-gobject gtk4 libadwaita python-pillow usbmuxd libimobiledevice
+```
 
-地图由 OpenStreetMap 提供，地点搜索使用 Nominatim；搜索内容会发送至 Nominatim 服务。程序在本机 127.0.0.1:8765 启动本地服务，关闭应用窗口时退出。地图通过 CDN 加载 Leaflet。
+如需指定外部 `pymobiledevice3` 虚拟环境路径，可设置环境变量 `XINGTU_ENV_PYTHON` 或 `PYMOBILEDEVICE3`。
 
-本工具基于 pymobiledevice3 的开发者模拟定位功能，iOS 27.2 曾出现连接中断，应用会尝试重连，无法保证始终生效。
+## 注意事项
+
+- 地图底图使用 OpenStreetMap（暗夜/极简样式在本地进行色调转换）及 Esri 卫星影像，地点搜索使用 Nominatim，道路贴合使用 OSRM 公共步行路由。
+- 程序通过持久化 `pymobiledevice3` 用户态隧道（`--userspace`）维持模拟坐标与跑步更新；停止模拟或关闭窗口时会尝试调用 `clear` 恢复真实 GPS。若手机位置仍停留在模拟坐标，请重启 iPhone。
