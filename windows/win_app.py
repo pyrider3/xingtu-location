@@ -25,9 +25,18 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 if "--ios-worker" in sys.argv:
-    from ios_worker import main as worker_main
+    import traceback
 
-    raise SystemExit(worker_main([a for a in sys.argv[1:] if a != "--ios-worker"]))
+    try:
+        from ios_worker import main as worker_main
+
+        raise SystemExit(worker_main([a for a in sys.argv[1:] if a != "--ios-worker"]))
+    except SystemExit:
+        raise
+    except BaseException:
+        traceback.print_exc(file=sys.stderr)
+        sys.stderr.flush()
+        raise SystemExit(1)
 
 from windows.win_backend import StudioController, create_server  # noqa: E402
 

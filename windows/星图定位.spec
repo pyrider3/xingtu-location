@@ -12,11 +12,30 @@ datas = [
 binaries = []
 hiddenimports = ["routing", "app", "ios_worker", "windows.win_backend"]
 
-for pkg in ("pymobiledevice3", "webview"):
-    d, b, h = collect_all(pkg)
-    datas += d
-    binaries += b
-    hiddenimports += h
+for pkg in (
+    "pymobiledevice3",
+    "webview",
+    "clr_loader",
+    "pythonnet",
+    "pytcp",
+    "bytestruct",
+    "opack2",
+    "qh3",
+    "cryptography",
+    "developer_disk_image",
+    "pytun_pmd3",
+    "ifaddr",
+    "bpylist2",
+    "defusedxml",
+    "PIL",
+):
+    try:
+        d, b, h = collect_all(pkg)
+        datas += d
+        binaries += b
+        hiddenimports += h
+    except Exception:
+        pass
 
 datas += collect_data_files("certifi")
 
