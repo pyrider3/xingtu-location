@@ -92,6 +92,15 @@ SVG_PATHS: dict[str, str] = {
         '<path d="M9.5 9.5a2.6 2.6 0 0 1 5 .8c0 1.7-2.5 2.1-2.5 3.7"/>'
         '<circle cx="12" cy="17.2" r="0.8" fill="currentColor" stroke="none"/>'
     ),
+    "wifi": (
+        '<path d="M5 12.6a10 10 0 0 1 14 0"/>'
+        '<path d="M8.5 16.1a5 5 0 0 1 7 0"/>'
+        '<circle cx="12" cy="19.5" r="1" fill="currentColor" stroke="none"/>'
+    ),
+    "refresh": (
+        '<path d="M21 12a9 9 0 1 1-2.64-6.36"/>'
+        '<path d="M21 3v6h-6"/>'
+    ),
 }
 
 _TEXTURE_CACHE: dict[tuple[str, int, str], Gdk.Texture] = {}

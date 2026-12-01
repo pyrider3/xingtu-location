@@ -136,11 +136,13 @@ if "--self-test" in sys.argv:
     _trace("unblock done")
     report: dict[str, object] = {"ok": True, "platform": sys.platform, "frozen": bool(getattr(sys, "frozen", False))}
     try:
-        _trace("import routing/app/workers")
+        _trace("import geo/updater/routing/app/workers")
         import android_worker  # noqa: E402
         import app  # noqa: E402, F401
+        import geo  # noqa: E402, F401
         import ios_worker  # noqa: E402, F401
         import routing  # noqa: E402, F401
+        import updater  # noqa: E402, F401
         from windows import win_backend  # noqa: E402, F401
 
         adb = android_worker.resolve_adb()

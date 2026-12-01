@@ -23,8 +23,15 @@ helper_apk = repo_root / "windows" / "assets" / "xingtu-android-helper.apk"
 if helper_apk.is_file():
     datas.append((str(helper_apk), "assets"))
 
+# Bundle CI-generated build_meta.json for in-app update version/SHA checks
+build_meta = repo_root / "build_meta.json"
+if build_meta.is_file():
+    datas.append((str(build_meta), "."))
+
 binaries = []
 hiddenimports = [
+    "geo",
+    "updater",
     "routing",
     "app",
     "ios_worker",

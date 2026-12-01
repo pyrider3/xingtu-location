@@ -1,6 +1,6 @@
 ﻿; Inno Setup 6 installer script for Xingtu Location (UTF-8 with BOM)
 #define MyAppName "星图定位"
-#define MyAppVersion "4.0.0"
+#define MyAppVersion "4.1.0"
 #define MyAppPublisher "Xingtu Location"
 #define MyAppURL "https://github.com/pyrider3/xingtu-location"
 #define MyAppExeName "星图定位.exe"

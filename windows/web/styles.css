@@ -827,7 +827,101 @@
 
   .guide-pill-btn {
     gap: 5px;
-    padding-inline: 11px;
+    padding-inline: 10px;
+    position: relative;
+  }
+
+  .update-dot {
+    position: absolute;
+    inset-block-start: 5px;
+    inset-inline-end: 5px;
+    inline-size: 7px;
+    block-size: 7px;
+    border-radius: 50%;
+    background-color: #10b981;
+    box-shadow: 0 0 0 2px var(--dock-bg);
+  }
+
+  .search-src-btn {
+    padding: 3px 7px;
+    min-height: 25px;
+    font-size: 11px;
+    flex-shrink: 0;
+  }
+
+  .goal-box {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 4px;
+    border-top: 1px solid var(--divider);
+  }
+
+  .goal-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 6px;
+  }
+
+  .goal-field {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .goal-input {
+    border: 1px solid var(--card-border);
+    background-color: var(--surface-muted);
+    border-radius: 9px;
+    padding: 6px 9px;
+    font-size: 12px;
+    font-weight: 600;
+    min-width: 0;
+    outline: none;
+
+    &:focus {
+      border-color: var(--accent-solid);
+    }
+  }
+
+  .goal-quick-row {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+    gap: 5px;
+  }
+
+  .wifi-form-row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    margin-top: 4px;
+
+    & > input:first-child {
+      flex: 1.5;
+    }
+  }
+
+  .wifi-code-input {
+    flex: 0.9;
+  }
+
+  dialog.update-dialog {
+    inline-size: min(520px, calc(100vw - 32px));
+  }
+
+  .update-notes {
+    max-block-size: 260px;
+    overflow-y: auto;
+    background-color: var(--card-bg);
+    border: 1px solid var(--card-border);
+    border-radius: 13px;
+    padding: 11px 13px;
+    font-size: 12px;
+    line-height: 1.55;
+    color: var(--text-secondary);
+    white-space: pre-wrap;
+    scrollbar-width: thin;
   }
 
   /* Contextual Inline Onboarding Card */

@@ -9,13 +9,13 @@ import re
 import sys
 import threading
 import time
+import webbrowser
 from collections import OrderedDict
 from dataclasses import asdict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from PIL import Image, ImageEnhance
@@ -30,12 +30,17 @@ if str(BASE_DIR) not in sys.path:
 
 from app import (  # noqa: E402
     LocationSimulation,
+    connect_android_wifi,
+    disconnect_android_wifi,
+    enable_android_wifi,
+    enable_ios_wifi,
     open_android_dev_options,
     pair_ios_device,
     probe_devices,
     reveal_ios_developer_mode,
     setup_android_device,
 )
+from geo import AMAP_URL, OSM_URL, SAT_URL, PlaceSearch  # noqa: E402
 from routing import (  # noqa: E402
     RoadRouter,
     RouteTrack,
@@ -44,21 +49,21 @@ from routing import (  # noqa: E402
     generate_oval_track,
     generate_road_loop,
     parse_gpx_text,
+    transport_osrm_profile,
 )
+from updater import APP_VERSION, GITHUB_REPO, check_for_updates  # noqa: E402
 
 WEB_DIR = BASE_DIR / "windows" / "web"
-USER_AGENT = "XingtuLocationDesktop/4.0"
-GEOCODER = "https://nominatim.openstreetmap.org/search"
-OSM_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
-SAT_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+USER_AGENT = f"XingtuLocationDesktop/{APP_VERSION}"
 CACHE_AGE = 7 * 86400
-MAX_MEMORY_TILES = 360
+MAX_MEMORY_TILES = 400
 RECENT_LIMIT = 10
+VALID_MAP_STYLES = ("amap", "amap_dark", "dark", "voyager", "osm", "satellite")
 
 _DARK_Y_LUT = [max(16, min(230, int(235 - (i / 255.0) ** 1.25 * 218))) for i in range(256)]
 _DARK_CB_LUT = [max(0, min(255, int(128 + (i - 128) * 0.72 + 4))) for i in range(256)]
 _DARK_CR_LUT = [max(0, min(255, int(128 + (i - 128) * 0.72 - 3))) for i in range(256)]
-_TILE_PATH_RE = re.compile(r"^/tiles/(dark|voyager|osm|satellite)/(\d+)/(\d+)/(\d+)\.png$")
+_TILE_PATH_RE = re.compile(r"^/tiles/(amap|amap_dark|dark|voyager|osm|satellite)/(\d+)/(\d+)/(\d+)\.png$")
 
 
 def user_data_dir() -> Path:
@@ -99,37 +104,8 @@ def normalized_places(records: Any) -> list[dict[str, Any]]:
     return result
 
 
-class PlaceSearch:
-    def __init__(self):
-        self.cache: dict[str, list[dict[str, Any]]] = {}
-        self.last_request = float("-inf")
-        self._lock = threading.Lock()
-
-    def search(self, query: str) -> list[dict[str, Any]]:
-        key = query.casefold()
-        with self._lock:
-            if key in self.cache:
-                return self.cache[key]
-            wait_s = max(0.0, 1.0 - (time.monotonic() - self.last_request))
-            if wait_s > 0:
-                time.sleep(wait_s)
-            self.last_request = time.monotonic()
-
-        params = urlencode({"format": "json", "limit": 5, "q": query, "accept-language": "zh-CN"})
-        request = Request(f"{GEOCODER}?{params}", headers={"User-Agent": USER_AGENT})
-        with urlopen(request, timeout=10) as response:
-            matches = json.load(response)
-        places = normalized_places([
-            {"lat": float(place["lat"]), "lon": float(place["lon"]), "name": place["display_name"]}
-            for place in matches
-        ])
-        with self._lock:
-            self.cache[key] = places
-        return places
-
-
 class TileProxy:
-    """Downloads, caches, and tone-grades OpenStreetMap / Esri satellite tiles."""
+    """Downloads, caches, and tone-grades Amap / OpenStreetMap / Esri satellite tiles."""
 
     def __init__(self, cache_root: Path):
         self.cache_root = cache_root
@@ -152,7 +128,8 @@ class TileProxy:
                 return cached
 
         is_sat = style == "satellite"
-        disk_ns = "satellite" if is_sat else "osm"
+        is_amap = style in ("amap", "amap_dark")
+        disk_ns = "amap" if is_amap else ("satellite" if is_sat else "osm")
         path = self.cache_root / disk_ns / str(z) / str(x) / f"{y}.tile"
         legacy = self.cache_root / disk_ns / str(z) / str(x) / f"{y}.png"
 
@@ -170,7 +147,9 @@ class TileProxy:
                 continue
 
         if raw is None:
-            template = os.environ.get("XINGTU_TILE_URL") or (SAT_URL if is_sat else OSM_URL)
+            template = os.environ.get("XINGTU_TILE_URL") or (
+                AMAP_URL if is_amap else (SAT_URL if is_sat else OSM_URL)
+            )
             url = template.format(z=z, x=x, y=y)
             try:
                 req = Request(url, headers={"User-Agent": USER_AGENT})
@@ -198,11 +177,11 @@ class TileProxy:
     def _render(self, data: bytes, style: str) -> tuple[bytes, str]:
         if style == "satellite":
             return data, "image/jpeg" if data[:2] == b"\xff\xd8" else "image/png"
-        if style == "osm" or os.environ.get("XINGTU_TILE_URL"):
+        if style in ("osm", "amap") or os.environ.get("XINGTU_TILE_URL"):
             return data, "image/png"
 
         im = Image.open(io.BytesIO(data)).convert("RGB")
-        if style == "dark":
+        if style in ("dark", "amap_dark"):
             y_ch, cb_ch, cr_ch = im.convert("YCbCr").split()
             out = Image.merge(
                 "YCbCr",
@@ -227,7 +206,10 @@ class StudioController:
         self.tile_proxy = TileProxy(cache_dir or tile_cache_dir())
 
         self.lock = threading.Lock()
-        self.simulation = LocationSimulation(on_run_tick=self._on_run_tick)
+        self.simulation = LocationSimulation(
+            on_run_tick=self._on_run_tick,
+            on_auto_finish=self._on_auto_finish,
+        )
         self.router = RoadRouter()
         self.searcher = PlaceSearch()
 
@@ -255,16 +237,37 @@ class StudioController:
             "status_code": "disconnected",
             "hint": "正在检测 iPhone / Android 设备…",
         }
+        self.update_info: dict[str, Any] | None = None
         self.last_heartbeat = time.monotonic()
         self.client_seen = False
 
         self._stop_probe = threading.Event()
         self._probe_thread = threading.Thread(target=self._probe_loop, daemon=True, name="win-usb-probe")
         self._probe_thread.start()
+        threading.Thread(target=self._background_update_check, daemon=True, name="win-update-check").start()
 
     def _on_run_tick(self, snap: RunSnapshot) -> None:
         with self.lock:
             self.last_run_snapshot = snap
+
+    def _on_auto_finish(self, _snap: RunSnapshot, cleared: bool) -> None:
+        with self.lock:
+            self.last_run_snapshot = None
+            if cleared:
+                self.needs_restore = False
+
+    def _background_update_check(self) -> None:
+        if self._stop_probe.wait(4.0):
+            return
+        res = check_for_updates(timeout=6.0)
+        with self.lock:
+            self.update_info = res
+
+    def check_updates_now(self) -> dict[str, Any]:
+        res = check_for_updates(timeout=8.0)
+        with self.lock:
+            self.update_info = res
+        return res
 
     def refresh_devices_now(self) -> dict[str, Any]:
         with self.lock:
@@ -303,11 +306,18 @@ class StudioController:
     def _load_prefs(self) -> dict[str, Any]:
         defaults: dict[str, Any] = {
             "color_scheme": "system",
-            "map_style": "dark",
+            "map_style": "amap_dark",
+            "search_provider": "cn",
+            "transport_mode": "run",
             "speed_kmh": 11.0,
             "loop_mode": "loop",
             "snap_to_road": True,
             "natural_variation": True,
+            "lap_lane_offset": True,
+            "occasional_pause": False,
+            "target_distance_m": 0.0,
+            "target_duration_s": 0.0,
+            "auto_restore_on_target": True,
             "follow_runner": True,
         }
         try:
@@ -318,8 +328,12 @@ class StudioController:
                         defaults[key] = loaded[key]
         except (OSError, ValueError):
             pass
-        if defaults["map_style"] not in ("dark", "voyager", "osm", "satellite"):
-            defaults["map_style"] = "dark"
+        if defaults["map_style"] not in VALID_MAP_STYLES:
+            defaults["map_style"] = "amap_dark"
+        if defaults["search_provider"] not in ("cn", "osm"):
+            defaults["search_provider"] = "cn"
+        if defaults["transport_mode"] not in ("run", "bike", "drive"):
+            defaults["transport_mode"] = "run"
         return defaults
 
     def _save_prefs(self) -> None:
@@ -356,7 +370,11 @@ class StudioController:
                 completed = [[p[0], p[1]] for p in comp]
                 remaining = [[p[0], p[1]] for p in rem]
             dev = dict(self.device_info)
+            finish_notice = self.simulation.last_finish_notice
+            if finish_notice:
+                self.simulation.last_finish_notice = ""
             return {
+                "app_version": APP_VERSION,
                 "connected": bool(dev.get("connected")),
                 "device_name": str(dev.get("device_name") or ""),
                 "driver_missing": bool(dev.get("driver_missing")),
@@ -375,6 +393,7 @@ class StudioController:
                 "phase": self.simulation.phase,
                 "detail": self.simulation.last_detail,
                 "error_code": self.simulation.last_error_code,
+                "finish_notice": finish_notice,
                 "needs_restore": self.needs_restore,
                 "run_snapshot": snap_dict,
                 "completed_path": completed,
@@ -385,21 +404,32 @@ class StudioController:
                 "milestones": [[m[0], m[1], m[2]] for m in self.milestones],
                 "history": list(self.history),
                 "prefs": dict(self.prefs),
+                "update_info": dict(self.update_info) if isinstance(self.update_info, dict) else None,
             }
 
     def update_prefs(self, updates: dict[str, Any]) -> dict[str, Any]:
+        allowed = (
+            "color_scheme",
+            "map_style",
+            "search_provider",
+            "transport_mode",
+            "speed_kmh",
+            "loop_mode",
+            "snap_to_road",
+            "natural_variation",
+            "lap_lane_offset",
+            "occasional_pause",
+            "target_distance_m",
+            "target_duration_s",
+            "auto_restore_on_target",
+            "follow_runner",
+        )
         with self.lock:
-            for key in (
-                "color_scheme",
-                "map_style",
-                "speed_kmh",
-                "loop_mode",
-                "snap_to_road",
-                "natural_variation",
-                "follow_runner",
-            ):
+            for key in allowed:
                 if key in updates:
                     self.prefs[key] = updates[key]
+            if self.prefs["map_style"] not in VALID_MAP_STYLES:
+                self.prefs["map_style"] = "amap_dark"
             self._save_prefs()
             return dict(self.prefs)
 
@@ -428,13 +458,14 @@ class StudioController:
                 self._save_history()
             return list(self.history)
 
-    def set_route(self, raw_waypoints: list[list[float]], snap: bool) -> dict[str, Any]:
+    def set_route(self, raw_waypoints: list[list[float]], snap: bool, transport_mode: str = "run") -> dict[str, Any]:
         waypoints = [(float(p[0]), float(p[1])) for p in raw_waypoints]
         warn = ""
         snapped = False
+        profile = transport_osrm_profile(transport_mode)
         if len(waypoints) >= 2 and snap:
             try:
-                path = self.router.snap(waypoints, profile="foot")
+                path = self.router.snap(waypoints, profile=profile)
                 snapped = True
             except Exception:
                 path = list(waypoints)
@@ -458,7 +489,14 @@ class StudioController:
             "warn": warn,
         }
 
-    def generate_loop(self, lat: float, lon: float, distance_m: float, kind: str) -> dict[str, Any]:
+    def generate_loop(
+        self,
+        lat: float,
+        lon: float,
+        distance_m: float,
+        kind: str,
+        transport_mode: str = "run",
+    ) -> dict[str, Any]:
         if kind == "oval":
             oval = generate_oval_track(lat, lon, target_distance_m=distance_m)
             waypoints = oval[::4] + [oval[0]]
@@ -466,8 +504,9 @@ class StudioController:
             snapped = False
             interval = 200.0
         else:
-            waypoints, path, snapped = generate_road_loop(lat, lon, distance_m, self.router)
-            interval = 1000.0
+            profile = transport_osrm_profile(transport_mode)
+            waypoints, path, snapped = generate_road_loop(lat, lon, distance_m, self.router, profile=profile)
+            interval = 1000.0 if distance_m <= 12000 else 2000.0
         track = RouteTrack(path)
         milestones = track.milestone_markers(interval)
         with self.lock:
@@ -513,14 +552,21 @@ class StudioController:
             speed = float(self.prefs["speed_kmh"])
         return export_gpx_text(track.points, speed_kmh=speed)
 
-    def start_run(self, speed_kmh: float, loop_mode: str, natural_variation: bool) -> dict[str, Any]:
+    def start_run(self, body: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
             track = self.route_track
+            prefs = dict(self.prefs)
         snap = self.simulation.start_run(
             track=track,
-            speed_kmh=float(speed_kmh),
-            loop_mode=str(loop_mode),
-            natural_variation=bool(natural_variation),
+            speed_kmh=float(body.get("speed_kmh", prefs["speed_kmh"])),
+            loop_mode=str(body.get("loop_mode", prefs["loop_mode"])),
+            natural_variation=bool(body.get("natural_variation", prefs["natural_variation"])),
+            transport_mode=str(body.get("transport_mode", prefs["transport_mode"])),
+            target_distance_m=float(body.get("target_distance_m", prefs["target_distance_m"]) or 0.0),
+            target_duration_s=float(body.get("target_duration_s", prefs["target_duration_s"]) or 0.0),
+            auto_restore_on_target=bool(body.get("auto_restore_on_target", prefs["auto_restore_on_target"])),
+            lap_lane_offset=bool(body.get("lap_lane_offset", prefs["lap_lane_offset"])),
+            occasional_pause=bool(body.get("occasional_pause", prefs["occasional_pause"])),
         )
         with self.lock:
             self.needs_restore = True
@@ -542,6 +588,17 @@ class StudioController:
             self.simulation.set_run_loop_mode(str(options["loop_mode"]))
         if "natural_variation" in options:
             self.simulation.set_natural_variation(bool(options["natural_variation"]))
+        if "lap_lane_offset" in options:
+            self.simulation.set_lap_lane_offset(bool(options["lap_lane_offset"]))
+        if "occasional_pause" in options:
+            self.simulation.set_occasional_pause(bool(options["occasional_pause"]))
+        if "target_distance_m" in options or "target_duration_s" in options:
+            self.simulation.set_run_targets(
+                float(options["target_distance_m"]) if "target_distance_m" in options else None,
+                float(options["target_duration_s"]) if "target_duration_s" in options else None,
+            )
+        if "auto_restore_on_target" in options:
+            self.simulation.set_auto_restore_on_target(bool(options["auto_restore_on_target"]))
         self.update_prefs(options)
         return {"ok": True}
 
@@ -563,6 +620,11 @@ class StudioController:
         self.refresh_devices_now()
         return res
 
+    def ios_enable_wifi(self, serial: str | None = None) -> dict[str, Any]:
+        res = enable_ios_wifi(serial)
+        self.refresh_devices_now()
+        return res
+
     def android_setup(self, serial: str | None = None) -> dict[str, Any]:
         res = setup_android_device(serial)
         self.refresh_devices_now()
@@ -570,6 +632,21 @@ class StudioController:
 
     def android_open_dev_options(self, serial: str | None = None) -> dict[str, Any]:
         return open_android_dev_options(serial)
+
+    def android_enable_wifi(self, serial: str | None = None) -> dict[str, Any]:
+        res = enable_android_wifi(serial)
+        self.refresh_devices_now()
+        return res
+
+    def android_connect_wifi(self, address: str, pair_code: str = "") -> dict[str, Any]:
+        res = connect_android_wifi(address, pair_code)
+        self.refresh_devices_now()
+        return res
+
+    def android_disconnect_wifi(self, address: str = "") -> dict[str, Any]:
+        res = disconnect_android_wifi(address)
+        self.refresh_devices_now()
+        return res
 
     def shutdown(self) -> bool:
         self._stop_probe.set()
@@ -652,7 +729,8 @@ def create_server(controller: StudioController, port: int = 0) -> ThreadingHTTPS
                 body = self._read_json()
                 if path == "/api/search":
                     q = str(body.get("query", "")).strip()
-                    places = controller.searcher.search(q) if q else []
+                    prov = str(body.get("provider", controller.prefs.get("search_provider", "cn")))
+                    places = controller.searcher.search(q, provider=prov) if q else []
                     self._send_json({"places": places})
                 elif path == "/api/prefs":
                     self._send_json({"prefs": controller.update_prefs(body)})
@@ -665,10 +743,29 @@ def create_server(controller: StudioController, port: int = 0) -> ThreadingHTTPS
                     self._send_json(controller.ios_pair(body.get("serial")))
                 elif path == "/api/ios/reveal_dev_mode":
                     self._send_json(controller.ios_reveal_dev_mode(body.get("serial")))
+                elif path == "/api/ios/enable_wifi":
+                    self._send_json(controller.ios_enable_wifi(body.get("serial")))
                 elif path == "/api/android/setup":
                     self._send_json(controller.android_setup(body.get("serial")))
                 elif path == "/api/android/open_dev_options":
                     self._send_json(controller.android_open_dev_options(body.get("serial")))
+                elif path == "/api/android/enable_wifi":
+                    self._send_json(controller.android_enable_wifi(body.get("serial")))
+                elif path == "/api/android/connect_wifi":
+                    self._send_json(controller.android_connect_wifi(
+                        str(body.get("address", "")), str(body.get("pair_code", ""))
+                    ))
+                elif path == "/api/android/disconnect_wifi":
+                    self._send_json(controller.android_disconnect_wifi(str(body.get("address", ""))))
+                elif path == "/api/update/check":
+                    self._send_json(controller.check_updates_now())
+                elif path == "/api/open_url":
+                    target_url = str(body.get("url", "")).strip()
+                    if target_url.startswith(f"https://github.com/{GITHUB_REPO}"):
+                        webbrowser.open(target_url)
+                        self._send_json({"ok": True})
+                    else:
+                        self._send_json({"error": "链接不在允许范围内"}, code=400)
                 elif path == "/api/heartbeat":
                     controller.touch_heartbeat()
                     self._send_json({"ok": True})
@@ -677,21 +774,25 @@ def create_server(controller: StudioController, port: int = 0) -> ThreadingHTTPS
                 elif path == "/api/history/delete":
                     self._send_json({"history": controller.delete_history(int(body["index"]))})
                 elif path == "/api/route/set":
-                    self._send_json(controller.set_route(body.get("waypoints", []), bool(body.get("snap", True))))
+                    self._send_json(controller.set_route(
+                        body.get("waypoints", []),
+                        bool(body.get("snap", True)),
+                        str(body.get("transport_mode", controller.prefs.get("transport_mode", "run"))),
+                    ))
                 elif path == "/api/route/generate":
                     self._send_json(controller.generate_loop(
-                        float(body["lat"]), float(body["lon"]), float(body["distance_m"]), str(body.get("kind", "road"))
+                        float(body["lat"]),
+                        float(body["lon"]),
+                        float(body["distance_m"]),
+                        str(body.get("kind", "road")),
+                        str(body.get("transport_mode", controller.prefs.get("transport_mode", "run"))),
                     ))
                 elif path == "/api/route/import_gpx":
                     self._send_json(controller.import_gpx(str(body.get("gpx_text", ""))))
                 elif path == "/api/route/export_gpx":
                     self._send_json({"filename": "xingtu-run.gpx", "gpx_text": controller.export_gpx()})
                 elif path == "/api/run/start":
-                    self._send_json(controller.start_run(
-                        float(body.get("speed_kmh", 11.0)),
-                        str(body.get("loop_mode", "loop")),
-                        bool(body.get("natural_variation", True)),
-                    ))
+                    self._send_json(controller.start_run(body))
                 elif path == "/api/run/pause":
                     self._send_json(controller.pause_run())
                 elif path == "/api/run/resume":

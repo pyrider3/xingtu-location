@@ -24,16 +24,32 @@ gi.require_version("Pango", "1.0")
 gi.require_version("PangoCairo", "1.0")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango, PangoCairo
 
+from geo import AMAP_URL, OSM_URL, SAT_URL, gcj02_to_wgs84, is_gcj_style, wgs84_to_gcj02
 from routing import haversine_distance
 
-USER_AGENT = "XingtuLocationDesktop/3.0"
+USER_AGENT = "XingtuLocationDesktop/4.1"
 TILE_SIZE = 256
 CACHE_AGE = 7 * 86400
 MAX_WORKERS = 6
 MAX_MEMORY_TILES = 360
-OSM_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 
 MAP_STYLES: dict[str, dict[str, str]] = {
+    "amap": {
+        "label": "高德",
+        "url": AMAP_URL,
+        "transform": "none",
+        "credit": "© 高德地图 AutoNavi (GCJ-02 自动纠偏)",
+        "credit_url": "https://www.amap.com",
+        "bg": "#eef1f4",
+    },
+    "amap_dark": {
+        "label": "高德暗夜",
+        "url": AMAP_URL,
+        "transform": "dark",
+        "credit": "© 高德地图 AutoNavi · 暗夜 (GCJ-02 自动纠偏)",
+        "credit_url": "https://www.amap.com",
+        "bg": "#12161d",
+    },
     "dark": {
         "label": "暗夜",
         "url": OSM_URL,
@@ -60,7 +76,7 @@ MAP_STYLES: dict[str, dict[str, str]] = {
     },
     "satellite": {
         "label": "卫星",
-        "url": "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        "url": SAT_URL,
         "transform": "none",
         "credit": "Tiles © Esri",
         "credit_url": "https://www.esri.com",
@@ -187,7 +203,7 @@ class MapView(Gtk.DrawingArea):
         on_waypoint_add: Callable[[float, float], None] | None = None,
         on_waypoint_drag: Callable[[int, float, float, bool], None] | None = None,
         on_waypoint_remove: Callable[[int], None] | None = None,
-        style: str = "dark",
+        style: str = "amap_dark",
     ):
         super().__init__()
         self.set_hexpand(True)
@@ -201,12 +217,13 @@ class MapView(Gtk.DrawingArea):
         self.on_waypoint_drag = on_waypoint_drag
         self.on_waypoint_remove = on_waypoint_remove
 
-        self.style = style if style in MAP_STYLES else "dark"
+        self.style = style if style in MAP_STYLES else "amap_dark"
         self.mode = "pin"  # "pin" | "run"
         self.route_editable = True
         self.zoom = 13
         # Default center: Taiyuan (from user's recent location) or sensible fallback
-        self.x, self.y = project(37.86999, 112.54371, self.zoom)
+        init_lat, init_lon = self._to_display(37.86999, 112.54371)
+        self.x, self.y = project(init_lat, init_lon, self.zoom)
 
         self.marker: tuple[float, float] | None = None
         self.pin_pulsing = False
@@ -281,10 +298,24 @@ class MapView(Gtk.DrawingArea):
         keys.connect("key-pressed", self._on_key)
         self.add_controller(keys)
 
+    def _to_display(self, lat: float, lon: float) -> tuple[float, float]:
+        if is_gcj_style(self.style):
+            return wgs84_to_gcj02(lat, lon)
+        return lat, lon
+
+    def _from_display(self, lat: float, lon: float) -> tuple[float, float]:
+        if is_gcj_style(self.style):
+            return gcj02_to_wgs84(lat, lon)
+        return lat, lon
+
+    def get_center_wgs84(self) -> tuple[float, float]:
+        d_lat, d_lon = unproject(self.x, self.y, self.zoom)
+        return self._from_display(d_lat, d_lon)
+
     def _style_url(self, style: str) -> str:
         if CUSTOM_TILE_URL:
             return CUSTOM_TILE_URL
-        return MAP_STYLES.get(style, MAP_STYLES["dark"])["url"]
+        return MAP_STYLES.get(style, MAP_STYLES["amap_dark"])["url"]
 
     def _style_cache_dir(self, style: str) -> Path:
         if CUSTOM_TILE_URL:
@@ -292,12 +323,24 @@ class MapView(Gtk.DrawingArea):
             return self.cache_root / ns
         if style in ("osm", "dark", "voyager"):
             return self.cache_root / "osm"
+        if style in ("amap", "amap_dark"):
+            return self.cache_root / "amap"
         return self.cache_root / style
 
     def set_style(self, style: str) -> None:
         if style not in MAP_STYLES or style == self.style:
             return
-        self.style = style
+        prev_gcj = is_gcj_style(self.style)
+        next_gcj = is_gcj_style(style)
+        if prev_gcj != next_gcj:
+            c_lat, c_lon = self.get_center_wgs84()
+            self.style = style
+            d_lat, d_lon = self._to_display(c_lat, c_lon)
+            self.x, self.y = project(d_lat, d_lon, self.zoom)
+            self._normalize()
+            self._fly_to = None
+        else:
+            self.style = style
         self.failed.clear()
         self.tile_state = None
         self.queue_draw()
@@ -379,7 +422,8 @@ class MapView(Gtk.DrawingArea):
     ) -> None:
         old_zoom = self.zoom
         target_zoom = old_zoom if zoom is None else max(2, min(19, int(zoom)))
-        tx, ty = project(latitude, longitude, target_zoom)
+        d_lat, d_lon = self._to_display(latitude, longitude)
+        tx, ty = project(d_lat, d_lon, target_zoom)
         tx -= left_inset / 2.0
         if not animate or abs(target_zoom - old_zoom) > 4:
             self.zoom = target_zoom
@@ -410,8 +454,9 @@ class MapView(Gtk.DrawingArea):
         if len(points) == 1:
             self.center_on(points[0][0], points[0][1], zoom=15, animate=True, left_inset=left_inset)
             return
-        lats = [p[0] for p in points]
-        lons = [p[1] for p in points]
+        disp = [self._to_display(p[0], p[1]) for p in points]
+        lats = [p[0] for p in disp]
+        lons = [p[1] for p in disp]
         min_lat, max_lat = min(lats), max(lats)
         min_lon, max_lon = min(lons), max(lons)
         center_lat = (min_lat + max_lat) / 2.0
@@ -467,7 +512,8 @@ class MapView(Gtk.DrawingArea):
     def _geo_to_screen(self, lat: float, lon: float) -> tuple[float, float]:
         w = self.get_allocated_width()
         h = self.get_allocated_height()
-        px, py = project(lat, lon, self.zoom)
+        d_lat, d_lon = self._to_display(lat, lon)
+        px, py = project(d_lat, d_lon, self.zoom)
         world = TILE_SIZE * (2.0 ** self.zoom)
         sx = w / 2.0 + ((px - self.x + world / 2.0) % world - world / 2.0)
         sy = h / 2.0 + (py - self.y)
@@ -481,7 +527,8 @@ class MapView(Gtk.DrawingArea):
         world = TILE_SIZE * (2.0 ** self.zoom)
         if not (0.0 <= wy <= world):
             return None
-        return unproject(wx, wy, self.zoom)
+        d_lat, d_lon = unproject(wx, wy, self.zoom)
+        return self._from_display(d_lat, d_lon)
 
     def _hit_waypoint(self, sx: float, sy: float, radius: float = 15.0) -> int:
         if self.mode != "run" or not self.waypoints:
@@ -800,7 +847,7 @@ class MapView(Gtk.DrawingArea):
                 cr.line_to(sx, sy)
 
     def _draw_route(self, cr: cairo.Context) -> None:
-        is_dark_map = self.style in ("dark", "satellite")
+        is_dark_map = self.style in ("dark", "amap_dark", "satellite")
         cr.set_line_cap(cairo.LINE_CAP_ROUND)
         cr.set_line_join(cairo.LINE_JOIN_ROUND)
 
@@ -1003,7 +1050,7 @@ class MapView(Gtk.DrawingArea):
         cr.stroke()
 
     def _draw_scale_bar(self, cr: cairo.Context, width: int, height: int) -> None:
-        center_lat, _ = unproject(self.x, self.y, self.zoom)
+        center_lat, _ = self.get_center_wgs84()
         meters_per_px = (156543.03392 * math.cos(math.radians(center_lat))) / (2.0 ** self.zoom)
         target_m = meters_per_px * 90.0
         if target_m <= 0:
@@ -1016,7 +1063,7 @@ class MapView(Gtk.DrawingArea):
                 break
         px_len = clamp_px = max(32.0, min(140.0, chosen / max(1e-6, meters_per_px)))
         label = f"{chosen // 1000} km" if chosen >= 1000 else f"{chosen} m"
-        dark = self.style in ("dark", "satellite")
+        dark = self.style in ("dark", "amap_dark", "satellite")
 
         x2 = width - 74.0
         x1 = x2 - clamp_px

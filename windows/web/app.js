@@ -4,13 +4,127 @@
 const $ = (id) => document.getElementById(id);
 
 const MAP_META = {
-  dark: { credit: "© OpenStreetMap contributors", url: "https://www.openstreetmap.org/copyright", bg: "#12161d" },
-  voyager: { credit: "© OpenStreetMap contributors", url: "https://www.openstreetmap.org/copyright", bg: "#eef1f4" },
-  osm: { credit: "© OpenStreetMap contributors", url: "https://www.openstreetmap.org/copyright", bg: "#eae6de" },
-  satellite: { credit: "Tiles © Esri", url: "https://www.esri.com", bg: "#0e151a" },
+  amap: { credit: "© 高德地图 AutoNavi (GCJ-02 自动纠偏)", url: "https://www.amap.com", bg: "#eef1f4", gcj: true },
+  amap_dark: { credit: "© 高德地图 AutoNavi · 暗夜 (GCJ-02 自动纠偏)", url: "https://www.amap.com", bg: "#12161d", gcj: true },
+  dark: { credit: "© OpenStreetMap contributors", url: "https://www.openstreetmap.org/copyright", bg: "#12161d", gcj: false },
+  voyager: { credit: "© OpenStreetMap contributors", url: "https://www.openstreetmap.org/copyright", bg: "#eef1f4", gcj: false },
+  osm: { credit: "© OpenStreetMap contributors", url: "https://www.openstreetmap.org/copyright", bg: "#eae6de", gcj: false },
+  satellite: { credit: "Tiles © Esri", url: "https://www.esri.com", bg: "#0e151a", gcj: false },
+};
+
+const TRANSPORT_CFG = {
+  run: {
+    label: "步行/跑步",
+    min: 3.0,
+    max: 20.0,
+    defaultSpeed: 11.0,
+    presets: [
+      { label: "步行 5", speed: 5.0 },
+      { label: "慢跑 8.5", speed: 8.5 },
+      { label: "配速 11", speed: 11.0 },
+      { label: "冲刺 15", speed: 15.0 },
+    ],
+    loops: [
+      { label: "400m操场", dist: 400, kind: "oval" },
+      { label: "1 km", dist: 1000, kind: "road" },
+      { label: "3 km", dist: 3000, kind: "road" },
+      { label: "5 km", dist: 5000, kind: "road" },
+      { label: "10 km", dist: 10000, kind: "road" },
+    ],
+  },
+  bike: {
+    label: "骑行",
+    min: 8.0,
+    max: 40.0,
+    defaultSpeed: 20.0,
+    presets: [
+      { label: "休闲 14", speed: 14.0 },
+      { label: "通勤 20", speed: 20.0 },
+      { label: "公路 28", speed: 28.0 },
+      { label: "冲刺 36", speed: 36.0 },
+    ],
+    loops: [
+      { label: "3 km", dist: 3000, kind: "road" },
+      { label: "5 km", dist: 5000, kind: "road" },
+      { label: "10 km", dist: 10000, kind: "road" },
+      { label: "20 km", dist: 20000, kind: "road" },
+    ],
+  },
+  drive: {
+    label: "驾车",
+    min: 15.0,
+    max: 120.0,
+    defaultSpeed: 50.0,
+    presets: [
+      { label: "城区 30", speed: 30.0 },
+      { label: "主干 50", speed: 50.0 },
+      { label: "快速 80", speed: 80.0 },
+      { label: "高速 110", speed: 110.0 },
+    ],
+    loops: [
+      { label: "5 km", dist: 5000, kind: "road" },
+      { label: "10 km", dist: 10000, kind: "road" },
+      { label: "20 km", dist: 20000, kind: "road" },
+      { label: "30 km", dist: 30000, kind: "road" },
+    ],
+  },
 };
 
 const TILE_SIZE = 256;
+
+function isGcjStyle(style) {
+  return Boolean(MAP_META[style]?.gcj);
+}
+
+function outOfChina(lat, lon) {
+  return !(lon >= 72.004 && lon <= 137.8347 && lat >= 0.8293 && lat <= 55.8271);
+}
+
+function _gcjTransformLat(x, y) {
+  let ret = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * Math.sqrt(Math.abs(x));
+  ret += ((20.0 * Math.sin(6.0 * x * Math.PI) + 20.0 * Math.sin(2.0 * x * Math.PI)) * 2.0) / 3.0;
+  ret += ((20.0 * Math.sin(y * Math.PI) + 40.0 * Math.sin((y / 3.0) * Math.PI)) * 2.0) / 3.0;
+  ret += ((160.0 * Math.sin((y / 12.0) * Math.PI) + 320.0 * Math.sin((y * Math.PI) / 30.0)) * 2.0) / 3.0;
+  return ret;
+}
+
+function _gcjTransformLon(x, y) {
+  let ret = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * Math.sqrt(Math.abs(x));
+  ret += ((20.0 * Math.sin(6.0 * x * Math.PI) + 20.0 * Math.sin(2.0 * x * Math.PI)) * 2.0) / 3.0;
+  ret += ((20.0 * Math.sin(x * Math.PI) + 40.0 * Math.sin((x / 3.0) * Math.PI)) * 2.0) / 3.0;
+  ret += ((150.0 * Math.sin((x / 12.0) * Math.PI) + 300.0 * Math.sin((x / 30.0) * Math.PI)) * 2.0) / 3.0;
+  return ret;
+}
+
+function wgs84ToGcj02(lat, lon) {
+  if (outOfChina(lat, lon)) return [lat, lon];
+  const a = 6378245.0;
+  const ee = 0.00669342162296594323;
+  let dlat = _gcjTransformLat(lon - 105.0, lat - 35.0);
+  let dlon = _gcjTransformLon(lon - 105.0, lat - 35.0);
+  const radLat = (lat / 180.0) * Math.PI;
+  let magic = Math.sin(radLat);
+  magic = 1 - ee * magic * magic;
+  const sqrtMagic = Math.sqrt(magic);
+  dlat = (dlat * 180.0) / (((a * (1 - ee)) / (magic * sqrtMagic)) * Math.PI);
+  dlon = (dlon * 180.0) / ((a / sqrtMagic) * Math.cos(radLat) * Math.PI);
+  return [lat + dlat, lon + dlon];
+}
+
+function gcj02ToWgs84(lat, lon) {
+  if (outOfChina(lat, lon)) return [lat, lon];
+  let wLat = lat;
+  let wLon = lon;
+  for (let i = 0; i < 5; i++) {
+    const [gLat, gLon] = wgs84ToGcj02(wLat, wLon);
+    const dLat = gLat - lat;
+    const dLon = gLon - lon;
+    wLat -= dLat;
+    wLon -= dLon;
+    if (Math.abs(dLat) < 1e-9 && Math.abs(dLon) < 1e-9) break;
+  }
+  return [wLat, wLon];
+}
 
 function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 
@@ -215,8 +329,39 @@ class CanvasMap {
     this.y = clamp(this.y, 0, world);
   }
 
+  _toDisplay(lat, lon) {
+    return isGcjStyle(this.style) ? wgs84ToGcj02(lat, lon) : [lat, lon];
+  }
+
+  _fromDisplay(lat, lon) {
+    return isGcjStyle(this.style) ? gcj02ToWgs84(lat, lon) : [lat, lon];
+  }
+
+  getCenterWgs84() {
+    const [dLat, dLon] = unproject(this.x, this.y, this.zoom);
+    return this._fromDisplay(dLat, dLon);
+  }
+
+  setStyle(nextStyle) {
+    if (!MAP_META[nextStyle] || nextStyle === this.style) return;
+    const oldGcj = isGcjStyle(this.style);
+    const newGcj = isGcjStyle(nextStyle);
+    if (oldGcj !== newGcj) {
+      const [cLat, cLon] = this.getCenterWgs84();
+      this.style = nextStyle;
+      const [dLat, dLon] = this._toDisplay(cLat, cLon);
+      [this.x, this.y] = project(dLat, dLon, this.zoom);
+      this._normalize();
+      this.flyTo = null;
+    } else {
+      this.style = nextStyle;
+    }
+    this.failed.clear();
+  }
+
   _geoToScreen(lat, lon) {
-    const [px, py] = project(lat, lon, this.zoom);
+    const [dLat, dLon] = this._toDisplay(lat, lon);
+    const [px, py] = project(dLat, dLon, this.zoom);
     const world = TILE_SIZE * Math.pow(2, this.zoom);
     const sx = this.width / 2 + (((px - this.x + world / 2) % world + world) % world) - world / 2;
     const sy = this.height / 2 + (py - this.y);
@@ -228,7 +373,8 @@ class CanvasMap {
     const wy = this.y + (sy - this.height / 2);
     const world = TILE_SIZE * Math.pow(2, this.zoom);
     if (wy < 0 || wy > world) return null;
-    return unproject(wx, wy, this.zoom);
+    const [dLat, dLon] = unproject(wx, wy, this.zoom);
+    return this._fromDisplay(dLat, dLon);
   }
 
   _hitWaypoint(sx, sy, radius = 15) {
@@ -246,7 +392,8 @@ class CanvasMap {
   centerOn(lat, lon, zoom = null, animate = true, leftInset = 0) {
     const oldZoom = this.zoom;
     const targetZoom = zoom === null ? oldZoom : clamp(Math.round(zoom), 2, 19);
-    const [tx0, ty] = project(lat, lon, targetZoom);
+    const [dLat, dLon] = this._toDisplay(lat, lon);
+    const [tx0, ty] = project(dLat, dLon, targetZoom);
     const tx = tx0 - leftInset / 2;
     if (!animate || Math.abs(targetZoom - oldZoom) > 4) {
       this.zoom = targetZoom;
@@ -275,8 +422,9 @@ class CanvasMap {
     if (pts.length === 1) { this.centerOn(pts[0][0], pts[0][1], 15, true, leftInset); return; }
     let minLat = 90, maxLat = -90, minLon = 180, maxLon = -180;
     for (const [lat, lon] of pts) {
-      minLat = Math.min(minLat, lat); maxLat = Math.max(maxLat, lat);
-      minLon = Math.min(minLon, lon); maxLon = Math.max(maxLon, lon);
+      const [dLat, dLon] = this._toDisplay(lat, lon);
+      minLat = Math.min(minLat, dLat); maxLat = Math.max(maxLat, dLat);
+      minLon = Math.min(minLon, dLon); maxLon = Math.max(maxLon, dLon);
     }
     const cLat = (minLat + maxLat) / 2;
     const cLon = (minLon + maxLon) / 2;
@@ -482,7 +630,7 @@ class CanvasMap {
   }
 
   _drawRoute(ctx, now) {
-    const isDarkMap = this.style === "dark" || this.style === "satellite";
+    const isDarkMap = this.style === "dark" || this.style === "amap_dark" || this.style === "satellite";
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
 
@@ -659,7 +807,7 @@ class CanvasMap {
   }
 
   _drawScaleBar(ctx) {
-    const [cLat] = unproject(this.x, this.y, this.zoom);
+    const [cLat] = this.getCenterWgs84();
     const mPerPx = (156543.03392 * Math.cos((cLat * Math.PI) / 180)) / Math.pow(2, this.zoom);
     const targetM = mPerPx * 90;
     if (targetM <= 0) return;
@@ -667,7 +815,7 @@ class CanvasMap {
     const chosen = steps.find((s) => s >= targetM * 0.65) || steps[steps.length - 1];
     const pxLen = clamp(chosen / Math.max(1e-6, mPerPx), 32, 140);
     const label = chosen >= 1000 ? `${chosen / 1000} km` : `${chosen} m`;
-    const dark = this.style === "dark" || this.style === "satellite";
+    const dark = this.style === "dark" || this.style === "amap_dark" || this.style === "satellite";
 
     const x2 = this.width - 74;
     const x1 = x2 - pxLen;
@@ -700,17 +848,32 @@ const appState = {
   milestones: [],
   simMode: "idle",
   simPhase: "idle",
+  searchProvider: "cn",
+  transportMode: "run",
   speedKmh: 11.0,
   loopMode: "loop",
   snapToRoad: true,
   naturalVariation: true,
+  lapLaneOffset: true,
+  occasionalPause: false,
+  targetDistanceM: 0,
+  targetDurationS: 0,
+  autoRestoreOnTarget: true,
   followRunner: true,
   dockCollapsed: false,
   busy: false,
+  appVersion: "4.1.0",
+  updateInfo: null,
 };
 
 let map = null;
 let routeSyncSeq = 0;
+
+function transportVerb(mode = appState.transportMode) {
+  if (mode === "bike") return "骑行";
+  if (mode === "drive") return "驾车";
+  return "跑步";
+}
 
 function showFeedback(text, warn = false) {
   const el = $("feedback-banner");
@@ -721,9 +884,10 @@ function showFeedback(text, warn = false) {
 
 function updateContextHint() {
   const note = $("map-note");
+  const verb = transportVerb();
   if (appState.mode === "pin") note.textContent = "点击地图任意位置选择传送坐标";
-  else if (appState.simMode === "running") note.textContent = "模拟跑步进行中 · 可实时拖动左侧配速滑块";
-  else note.textContent = "点击地图添加跑步节点 · 拖动节点微调 · 右键删除";
+  else if (appState.simMode === "running") note.textContent = `模拟${verb}进行中 · 可实时拖动左侧速度滑块`;
+  else note.textContent = `点击地图添加${verb}节点 · 拖动节点微调 · 右键删除`;
 }
 
 function dockInset() {
@@ -775,13 +939,27 @@ function setMode(mode) {
 
 function setMapStyle(style) {
   if (!MAP_META[style]) return;
-  map.style = style;
+  map.setStyle(style);
   document.querySelectorAll("[data-map-style]").forEach((btn) => {
     btn.setAttribute("aria-pressed", String(btn.dataset.mapStyle === style));
   });
   const link = $("attribution-link");
   link.textContent = MAP_META[style].credit;
   link.href = MAP_META[style].url;
+}
+
+function setSearchProvider(provider, persist = false) {
+  appState.searchProvider = provider === "osm" ? "osm" : "cn";
+  const btn = $("search-provider-btn");
+  if (btn) {
+    btn.textContent = appState.searchProvider === "cn" ? "国内" : "OSM";
+    btn.title = appState.searchProvider === "cn"
+      ? "当前：国内中文 POI 搜索（点击切换为 OSM 全球）"
+      : "当前：OSM 全球搜索（点击切换为国内中文 POI）";
+  }
+  if (persist) {
+    api("/api/prefs", { search_provider: appState.searchProvider }).catch(() => {});
+  }
 }
 
 function selectPin(place, center = false) {
@@ -860,12 +1038,19 @@ async function syncRouteToBackend(fit = false, snapOverride = null) {
   const seq = ++routeSyncSeq;
   const snap = snapOverride === null ? appState.snapToRoad : snapOverride;
   if (appState.waypoints.length < 2 || !snap) {
-    // Immediate local straight-line calculation before backend confirms
-    const data = await api("/api/route/set", { waypoints: appState.waypoints, snap: false });
+    const data = await api("/api/route/set", {
+      waypoints: appState.waypoints,
+      snap: false,
+      transport_mode: appState.transportMode,
+    });
     if (seq === routeSyncSeq) applyRouteData(data, fit);
     return;
   }
-  const data = await api("/api/route/set", { waypoints: appState.waypoints, snap: true });
+  const data = await api("/api/route/set", {
+    waypoints: appState.waypoints,
+    snap: true,
+    transport_mode: appState.transportMode,
+  });
   if (seq !== routeSyncSeq) return;
   applyRouteData(data, fit);
   if (data.warn) showFeedback(data.warn, true);
@@ -879,20 +1064,134 @@ function refreshRouteMetrics() {
   $("route-pts").textContent = String(appState.waypoints.length);
 }
 
+async function generateLoopByBtn(btn) {
+  if (appState.simMode === "running") return;
+  const dist = Number(btn.dataset.dist);
+  const kind = btn.dataset.kind;
+  const [lat, lon] = appState.waypoints[0] ||
+    (appState.selected ? [appState.selected.lat, appState.selected.lon] : map.getCenterWgs84());
+  showFeedback(kind === "oval" ? "正在生成标准操场跑道…" : `正在沿路网生成 ${formatDistance(dist)} 环线…`);
+  try {
+    const res = await api("/api/route/generate", {
+      lat,
+      lon,
+      distance_m: dist,
+      kind,
+      transport_mode: appState.transportMode,
+    });
+    applyRouteData(res, true);
+    if (kind === "oval") showFeedback(`已生成 ${formatDistance(res.total_distance_m)} 操场跑道`);
+    else showFeedback(
+      res.snapped ? `已生成贴合道路环线（${formatDistance(res.total_distance_m)}）`
+                  : `离线模式：已生成几何环线（${formatDistance(res.total_distance_m)}）`,
+      !res.snapped
+    );
+  } catch (e) {
+    showFeedback(`环线生成失败：${e.message}`, true);
+  }
+}
+
+function applyTransportMode(mode, { resetSpeed = false, persist = false, resnap = false } = {}) {
+  const next = TRANSPORT_CFG[mode] ? mode : "run";
+  const cfg = TRANSPORT_CFG[next];
+  appState.transportMode = next;
+
+  document.querySelectorAll(".transport-btn").forEach((b) => {
+    const active = b.dataset.transport === next;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-pressed", String(active));
+  });
+
+  const slider = $("speed-slider");
+  slider.min = String(cfg.min);
+  slider.max = String(cfg.max);
+  slider.step = next === "drive" ? "1" : "0.1";
+
+  // Rebuild preset speed chips
+  const presetRow = $("preset-row");
+  presetRow.replaceChildren();
+  cfg.presets.forEach((p) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chip-btn speed-chip";
+    btn.dataset.speed = String(p.speed);
+    btn.textContent = p.label;
+    btn.onclick = () => updateSpeedUI(p.speed, true);
+    presetRow.append(btn);
+  });
+
+  // Rebuild quick loop buttons
+  const genRow = $("gen-row");
+  genRow.replaceChildren();
+  const editable = !appState.busy && appState.simMode !== "running";
+  cfg.loops.forEach((lp) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chip-btn gen-btn";
+    btn.dataset.dist = String(lp.dist);
+    btn.dataset.kind = lp.kind;
+    btn.textContent = lp.label;
+    btn.disabled = !editable;
+    btn.onclick = () => generateLoopByBtn(btn);
+    genRow.append(btn);
+  });
+
+  const startSpan = $("run-start-btn")?.querySelector("span");
+  if (startSpan) startSpan.textContent = `开始模拟${transportVerb(next)}`;
+
+  const nextSpeed = resetSpeed ? cfg.defaultSpeed : clamp(appState.speedKmh, cfg.min, cfg.max);
+  updateSpeedUI(nextSpeed, persist);
+  updateContextHint();
+
+  if (persist) {
+    api("/api/prefs", { transport_mode: next, speed_kmh: appState.speedKmh }).catch(() => {});
+  }
+  if (resnap && appState.waypoints.length >= 2 && appState.snapToRoad && appState.simMode !== "running") {
+    syncRouteToBackend(false);
+  }
+}
+
 function updateSpeedUI(kmh, pushToBackend = true) {
-  appState.speedKmh = clamp(Number(kmh), 3.0, 20.0);
+  const cfg = TRANSPORT_CFG[appState.transportMode] || TRANSPORT_CFG.run;
+  appState.speedKmh = clamp(Number(kmh), cfg.min, cfg.max);
   const slider = $("speed-slider");
   slider.value = appState.speedKmh.toFixed(1);
   slider.setAttribute("aria-valuetext", `${appState.speedKmh.toFixed(1)} 公里每小时`);
   syncSliderVars(slider);
-  $("speed-label").textContent = `${appState.speedKmh.toFixed(1)} km/h`;
-  $("pace-label").textContent = formatPace(appState.speedKmh);
+  if (appState.transportMode === "run") {
+    $("speed-label").textContent = `${appState.speedKmh.toFixed(1)} km/h`;
+    $("pace-label").textContent = formatPace(appState.speedKmh);
+  } else {
+    $("speed-label").textContent = `${cfg.label}模式 · ${formatPace(appState.speedKmh)}`;
+    $("pace-label").textContent = `${appState.speedKmh.toFixed(1)} km/h`;
+  }
   document.querySelectorAll(".speed-chip").forEach((btn) => {
-    btn.classList.toggle("active-chip", Math.abs(Number(btn.dataset.speed) - appState.speedKmh) < 0.15);
+    btn.classList.toggle("active-chip", Math.abs(Number(btn.dataset.speed) - appState.speedKmh) < 0.25);
   });
   refreshRouteMetrics();
   if (pushToBackend) {
     api("/api/run/options", { speed_kmh: appState.speedKmh }).catch(() => {});
+  }
+}
+
+function syncTargetInputs(distM, durS, pushToBackend = false) {
+  appState.targetDistanceM = Math.max(0, Number(distM) || 0);
+  appState.targetDurationS = Math.max(0, Number(durS) || 0);
+  const kmVal = appState.targetDistanceM > 0 ? Number((appState.targetDistanceM / 1000).toFixed(2)) : 0;
+  const minVal = appState.targetDurationS > 0 ? Math.round(appState.targetDurationS / 60) : 0;
+  $("target-dist-input").value = String(kmVal);
+  $("target-min-input").value = String(minVal);
+  document.querySelectorAll(".goal-preset").forEach((b) => {
+    const bKm = Number(b.dataset.goalKm || 0);
+    const bMin = Number(b.dataset.goalMin || 0);
+    const active = Math.abs(bKm - kmVal) < 0.05 && bMin === minVal;
+    b.classList.toggle("active-chip", active);
+  });
+  if (pushToBackend) {
+    api("/api/run/options", {
+      target_distance_m: appState.targetDistanceM,
+      target_duration_s: appState.targetDurationS,
+    }).catch(() => {});
   }
 }
 
@@ -904,24 +1203,36 @@ function applyRunTelemetry(snap, completed, remaining) {
     map.setRunnerState(false, false, null, null, 0, [], []);
     return;
   }
-  map.setRunnerState(true, snap.state !== "running", snap.lat, snap.lon, snap.bearing_deg, completed, remaining);
+  map.setRunnerState(true, snap.state !== "running" || Boolean(snap.micro_pause), snap.lat, snap.lon, snap.bearing_deg, completed, remaining);
   if (appState.followRunner && snap.state === "running") {
     map.centerOn(snap.lat, snap.lon, null, true, dockInset());
   }
 
-  const labelMap = { running: "● 模拟跑步中", paused: "⏸ 已暂停跑步", finished: "✓ 已到达终点" };
-  const statusText = labelMap[snap.state] || "实时跑步遥测";
+  const verb = transportVerb(snap.transport_mode || appState.transportMode);
+  const labelMap = {
+    running: snap.micro_pause ? `⏸ 模拟等灯/停顿` : `● 模拟${verb}中`,
+    paused: `⏸ 已暂停${verb}`,
+    finished: snap.finish_reason ? `✓ ${snap.finish_reason}` : "✓ 已到达终点",
+  };
+  const statusText = labelMap[snap.state] || `实时${verb}遥测`;
   $("run-state-badge").textContent = statusText;
-  $("run-lap-badge").textContent = `第 ${snap.lap} 圈`;
-  $("run-progress-fill").style.inlineSize = `${Math.round((snap.progress || 0) * 100)}%`;
+  const hasGoal = (snap.target_distance_m || 0) > 0 || (snap.target_duration_s || 0) > 0;
+  const progressRatio = hasGoal ? (snap.target_progress || 0) : (snap.progress || 0);
+  $("run-lap-badge").textContent = hasGoal
+    ? `目标 ${Math.round(progressRatio * 100)}% · 第 ${snap.lap} 圈`
+    : `第 ${snap.lap} 圈`;
+  $("run-progress-fill").style.inlineSize = `${Math.round(clamp(progressRatio, 0, 1) * 100)}%`;
   $("tele-dist").textContent = formatDistance(snap.covered_distance_m);
   $("tele-time").textContent = formatDuration(snap.elapsed_s);
   $("tele-pace").textContent = snap.pace_text;
   $("tele-eta").textContent = formatDuration(snap.eta_s);
 
   $("hud-status-lbl").textContent = `${statusText} · 第 ${snap.lap} 圈`;
+  const targetSuffix = (snap.target_distance_m || 0) > 0
+    ? ` / 目标 ${formatDistance(snap.target_distance_m)}`
+    : ` / ${formatDistance(snap.total_distance_m)}`;
   $("hud-metrics-lbl").textContent =
-    `${formatDistance(snap.covered_distance_m)} / ${formatDistance(snap.total_distance_m)} · ${snap.pace_text} · ${formatDuration(snap.elapsed_s)}`;
+    `${formatDistance(snap.covered_distance_m)}${targetSuffix} · ${snap.pace_text} · ${formatDuration(snap.elapsed_s)}`;
 
   const paused = snap.state === "paused";
   const finished = snap.state === "finished";
@@ -930,7 +1241,7 @@ function applyRunTelemetry(snap, completed, remaining) {
   const playSvg = '<polygon points="7,5 19,12 7,19" fill="currentColor" stroke="none"/>';
   const pauseSvg = '<rect x="6.5" y="5" width="3.8" height="14" rx="1" fill="currentColor" stroke="none"/><rect x="13.7" y="5" width="3.8" height="14" rx="1" fill="currentColor" stroke="none"/>';
   $("run-pause-icon").innerHTML = paused ? playSvg : pauseSvg;
-  $("run-pause-lbl").textContent = paused ? "继续跑步" : "暂停跑步";
+  $("run-pause-lbl").textContent = paused ? `继续${verb}` : `暂停${verb}`;
   $("hud-pause-icon").innerHTML = paused ? playSvg : pauseSvg;
 }
 
@@ -1198,7 +1509,8 @@ function renderDeviceSwitcher(state) {
     btn.type = "button";
     btn.className = "dev-chip" + (d.serial === activeSerial ? " active" : "");
     const tag = d.platform === "android" ? "Android" : "iOS";
-    btn.textContent = `${tag} · ${d.name || tag}`;
+    const conn = d.connection_type === "wifi" ? " Wi-Fi" : "";
+    btn.textContent = `${tag}${conn} · ${d.name || tag}`;
     btn.onclick = async () => {
       try {
         await api("/api/device/select", { platform: d.platform, serial: d.serial });
@@ -1213,18 +1525,24 @@ function renderDeviceSwitcher(state) {
 
 function updateDeviceStatus(state) {
   lastDeviceState = state;
+  if (state.app_version) appState.appVersion = state.app_version;
+  if (state.update_info) renderUpdateInfo(state.update_info);
+
   const dot = $("status-dot");
   dot.className = "status-dot";
 
   const plat = state.active_platform || "none";
+  const isWifi = state.active_device?.connection_type === "wifi";
   const badge = $("platform-badge");
   if (badge) {
-    badge.textContent = plat === "ios" ? "iOS" : (plat === "android" ? "Android" : "双端");
+    const pText = plat === "ios" ? "iOS" : (plat === "android" ? "Android" : "双端");
+    badge.textContent = isWifi ? `${pText} Wi-Fi` : pText;
   }
 
   if (state.connected) {
     const platTag = plat === "android" ? "Android" : "iOS";
-    $("device-title").textContent = `已连接 · ${state.device_name || platTag}`;
+    const connTag = isWifi ? " [Wi-Fi]" : "";
+    $("device-title").textContent = `已连接${connTag} · ${state.device_name || platTag}`;
   } else if (state.driver_missing) {
     $("device-title").textContent = "未检测到手机（缺少 Apple 驱动）";
   } else {
@@ -1232,6 +1550,7 @@ function updateDeviceStatus(state) {
   }
 
   const isAndroidSim = (state.sim_platform || plat) === "android";
+  const verb = transportVerb();
   if (state.phase === "connecting") {
     dot.classList.add("retrying");
     $("device-sub").textContent = isAndroidSim ? "正在建立 Android 模拟定位通道…" : "正在建立 iOS 开发者定位隧道…";
@@ -1241,7 +1560,7 @@ function updateDeviceStatus(state) {
   } else if (state.phase === "sending") {
     if (state.mode === "running") {
       dot.classList.add("running");
-      $("device-sub").textContent = "模拟跑步同步中 · 实时每秒更新";
+      $("device-sub").textContent = `模拟${verb}同步中 · 实时每秒更新`;
     } else {
       dot.classList.add("connected");
       $("device-sub").textContent = "模拟定位维持中 · 自动保活";
@@ -1254,9 +1573,9 @@ function updateDeviceStatus(state) {
     $("device-sub").textContent = state.hint || "连接 iPhone 需安装 Apple Devices 或 iTunes";
   } else if (state.connected) {
     dot.classList.add("connected");
-    $("device-sub").textContent = state.hint || "USB 就绪 · 点击开始即可模拟";
+    $("device-sub").textContent = state.hint || (isWifi ? "Wi-Fi 无线就绪 · 点击开始即可模拟" : "USB 就绪 · 点击开始即可模拟");
   } else {
-    $("device-sub").textContent = state.hint || "支持 iPhone 与 Android · 插线后点击「向导」查看步骤";
+    $("device-sub").textContent = state.hint || "支持 iPhone 与 Android · 支持 USB 或局域网无线连接";
   }
 
   renderSetupBanner(state);
@@ -1291,6 +1610,108 @@ function updateControls() {
   $("export-gpx-btn").disabled = !routeReady;
   $("snap-switch").disabled = !editable;
   document.querySelectorAll(".gen-btn").forEach((b) => { b.disabled = !editable; });
+  document.querySelectorAll(".transport-btn").forEach((b) => { b.disabled = !editable; });
+}
+
+function showWifiFeedback(text, warn = false) {
+  const el = $("wifi-feedback");
+  if (!el) return;
+  el.textContent = text;
+  el.hidden = !text;
+  el.classList.toggle("warn", Boolean(warn));
+}
+
+function openWifiDialog() {
+  const dialog = $("wifi-dialog");
+  if (!dialog) return;
+  showWifiFeedback("");
+  if (!dialog.open) dialog.showModal();
+}
+
+function renderUpdateInfo(info) {
+  if (!info || typeof info !== "object") return;
+  appState.updateInfo = info;
+  const dot = $("update-dot");
+  if (dot) dot.hidden = !info.has_update;
+
+  const sub = $("update-version-sub");
+  if (sub) {
+    sub.textContent = info.latest_version
+      ? `当前版本：v${info.current_version || appState.appVersion} · 最新发布：${info.latest_version}`
+      : `当前版本：v${info.current_version || appState.appVersion}`;
+  }
+  const box = $("update-status-box");
+  if (box) {
+    box.textContent = info.message || "检查完成";
+    box.classList.toggle("warn", !info.ok);
+  }
+  const notesBox = $("update-notes-box");
+  if (notesBox) {
+    const notes = (info.notes || "").trim();
+    notesBox.textContent = notes;
+    notesBox.hidden = !notes;
+  }
+  const dlBtn = $("update-download-btn");
+  if (dlBtn) {
+    const url = info.download_url || info.release_url || "";
+    dlBtn.dataset.url = url;
+    dlBtn.hidden = !url || (!info.has_update && info.ok);
+    if (info.has_update) dlBtn.textContent = "前往下载最新版本";
+  }
+}
+
+async function checkUpdatesNow() {
+  const box = $("update-status-box");
+  const btn = $("update-recheck-btn");
+  if (box) {
+    box.textContent = "正在连接 GitHub Releases 检查更新…";
+    box.classList.remove("warn");
+  }
+  if (btn) btn.disabled = true;
+  try {
+    const info = await api("/api/update/check", {});
+    renderUpdateInfo(info);
+  } catch (e) {
+    if (box) {
+      box.textContent = `检查更新失败：${e.message}`;
+      box.classList.add("warn");
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function openUpdateDialog() {
+  const dialog = $("update-dialog");
+  if (!dialog) return;
+  if (!dialog.open) dialog.showModal();
+  if (appState.updateInfo) renderUpdateInfo(appState.updateInfo);
+  else checkUpdatesNow();
+}
+
+function wireModalDialog(dialog) {
+  if (!dialog) return;
+  dialog.addEventListener("close", () => {
+    dialog.returnValue = "";
+  });
+  dialog.addEventListener("cancel", (event) => {
+    if (!supportsTopLayerExit()) {
+      event.preventDefault();
+      closeTopLayer(dialog);
+    }
+  });
+  // Fallback for engines without native <dialog closedby="any">
+  if (!("closedBy" in HTMLDialogElement.prototype)) {
+    const isOutside = (e) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    let pressedOutside = false;
+    dialog.addEventListener("pointerdown", (e) => { pressedOutside = isOutside(e); });
+    dialog.addEventListener("pointerup", (e) => {
+      if (pressedOutside && isOutside(e)) closeTopLayer(dialog);
+    });
+  }
 }
 
 async function pollState() {
@@ -1300,6 +1721,9 @@ async function pollState() {
     appState.simPhase = s.phase;
     updateDeviceStatus(s);
     applyRunTelemetry(s.run_snapshot, s.completed_path, s.remaining_path);
+    if (s.finish_notice) {
+      showFeedback(s.finish_notice, false);
+    }
     updateControls();
     updateContextHint();
   } catch (e) {
@@ -1349,20 +1773,33 @@ async function init() {
   const state = await api("/api/state");
   const prefs = state.prefs || {};
   setColorScheme(prefs.color_scheme || "system");
-  setMapStyle(prefs.map_style || "dark");
+  setMapStyle(prefs.map_style || "amap_dark");
+  setSearchProvider(prefs.search_provider || "cn", false);
+
   appState.snapToRoad = prefs.snap_to_road !== false;
   appState.naturalVariation = prefs.natural_variation !== false;
+  appState.lapLaneOffset = prefs.lap_lane_offset !== false;
+  appState.occasionalPause = Boolean(prefs.occasional_pause);
+  appState.autoRestoreOnTarget = prefs.auto_restore_on_target !== false;
   appState.followRunner = prefs.follow_runner !== false;
   appState.loopMode = prefs.loop_mode || "loop";
+  appState.speedKmh = Number(prefs.speed_kmh || 11.0);
+
   $("snap-switch").checked = appState.snapToRoad;
   $("natural-switch").checked = appState.naturalVariation;
+  $("lap-offset-switch").checked = appState.lapLaneOffset;
+  $("occ-pause-switch").checked = appState.occasionalPause;
+  $("auto-restore-switch").checked = appState.autoRestoreOnTarget;
   $("follow-switch").checked = appState.followRunner;
+
   document.querySelectorAll(".loop-btn").forEach((b) => {
     const active = b.dataset.loop === appState.loopMode;
     b.classList.toggle("active", active);
     b.setAttribute("aria-pressed", String(active));
   });
-  updateSpeedUI(prefs.speed_kmh || 11.0, false);
+
+  applyTransportMode(prefs.transport_mode || "run", { resetSpeed: false, persist: false, resnap: false });
+  syncTargetInputs(prefs.target_distance_m || 0, prefs.target_duration_s || 0, false);
 
   renderHistory(state.history || []);
   if (state.history && state.history.length) {
@@ -1412,7 +1849,11 @@ async function init() {
     if (appState.selected) map.centerOn(appState.selected.lat, appState.selected.lon, Math.max(14, map.zoom), true, dockInset());
   };
 
-  // Search
+  // Search + Provider toggle
+  $("search-provider-btn").onclick = () => {
+    setSearchProvider(appState.searchProvider === "cn" ? "osm" : "cn", true);
+  };
+
   $("search-form").onsubmit = async (e) => {
     e.preventDefault();
     const query = $("search-input").value.trim();
@@ -1422,15 +1863,15 @@ async function init() {
     card.hidden = false;
     card.innerHTML = '<div class="muted-note">正在搜索地点…</div>';
     try {
-      const { places } = await api("/api/search", { query });
+      const { places } = await api("/api/search", { query, provider: appState.searchProvider });
       card.replaceChildren();
       if (!places || !places.length) {
-        card.innerHTML = '<div class="muted-note">没有找到匹配的地点</div>';
+        card.innerHTML = '<div class="muted-note">没有找到匹配的地点，可切换搜索源或直接输入「纬度,经度」</div>';
         return;
       }
       const head = document.createElement("div");
       head.className = "search-res-head";
-      head.innerHTML = '<span class="metric-label">搜索结果</span>';
+      head.innerHTML = `<span class="metric-label">搜索结果（${appState.searchProvider === "cn" ? "国内" : "OSM"}）</span>`;
       const closeBtn = document.createElement("button");
       closeBtn.type = "button";
       closeBtn.className = "icon-btn";
@@ -1444,7 +1885,7 @@ async function init() {
         btn.type = "button";
         btn.className = "search-result-btn";
         btn.textContent = p.name;
-        btn.title = p.name;
+        btn.title = `${p.name} (${p.lat.toFixed(5)}, ${p.lon.toFixed(5)})`;
         btn.onclick = () => {
           selectPin(p, true);
           $("search-input").value = p.name;
@@ -1493,6 +1934,16 @@ async function init() {
     }
   };
 
+  // Transport Mode Selector
+  document.querySelectorAll(".transport-btn").forEach((btn) => {
+    btn.onclick = () => {
+      if (appState.simMode === "running") return;
+      const mode = btn.dataset.transport;
+      if (mode === appState.transportMode) return;
+      applyTransportMode(mode, { resetSpeed: true, persist: true, resnap: true });
+    };
+  });
+
   // Route Tools
   $("undo-wp-btn").onclick = () => { appState.waypoints.pop(); syncRouteToBackend(false); };
   $("close-loop-btn").onclick = () => {
@@ -1510,29 +1961,6 @@ async function init() {
     api("/api/prefs", { snap_to_road: appState.snapToRoad }).catch(() => {});
     if (appState.waypoints.length >= 2) syncRouteToBackend(false);
   };
-
-  document.querySelectorAll(".gen-btn").forEach((btn) => {
-    btn.onclick = async () => {
-      if (appState.simMode === "running") return;
-      const dist = Number(btn.dataset.dist);
-      const kind = btn.dataset.kind;
-      const [lat, lon] = appState.waypoints[0] ||
-        (appState.selected ? [appState.selected.lat, appState.selected.lon] : unproject(map.x, map.y, map.zoom));
-      showFeedback(kind === "oval" ? "正在生成标准操场跑道…" : `正在沿街道生成 ${formatDistance(dist)} 环线…`);
-      try {
-        const res = await api("/api/route/generate", { lat, lon, distance_m: dist, kind });
-        applyRouteData(res, true);
-        if (kind === "oval") showFeedback(`已生成 ${formatDistance(res.total_distance_m)} 操场跑道`);
-        else showFeedback(
-          res.snapped ? `已生成贴合道路环线（${formatDistance(res.total_distance_m)}）`
-                      : `离线模式：已生成几何环线（${formatDistance(res.total_distance_m)}）`,
-          !res.snapped
-        );
-      } catch (e) {
-        showFeedback(`环线生成失败：${e.message}`, true);
-      }
-    };
-  });
 
   // GPX Import / Export (supports native pywebview dialog or HTML5 fallback)
   $("import-gpx-btn").onclick = async () => {
@@ -1586,11 +2014,9 @@ async function init() {
     }
   };
 
-  // Pace & Physics
+  // Pace, Targets & Realism Controls
   $("speed-slider").oninput = (e) => updateSpeedUI(e.target.value, true);
-  document.querySelectorAll(".speed-chip").forEach((btn) => {
-    btn.onclick = () => updateSpeedUI(btn.dataset.speed, true);
-  });
+
   document.querySelectorAll(".loop-btn").forEach((btn) => {
     btn.onclick = () => {
       appState.loopMode = btn.dataset.loop;
@@ -1602,9 +2028,37 @@ async function init() {
       api("/api/run/options", { loop_mode: appState.loopMode }).catch(() => {});
     };
   });
+
+  const handleGoalChange = () => {
+    const km = Math.max(0, Number($("target-dist-input").value) || 0);
+    const mins = Math.max(0, Number($("target-min-input").value) || 0);
+    syncTargetInputs(km * 1000, mins * 60, true);
+  };
+  $("target-dist-input").onchange = handleGoalChange;
+  $("target-min-input").onchange = handleGoalChange;
+  document.querySelectorAll(".goal-preset").forEach((btn) => {
+    btn.onclick = () => {
+      const km = Number(btn.dataset.goalKm || 0);
+      const mins = Number(btn.dataset.goalMin || 0);
+      syncTargetInputs(km * 1000, mins * 60, true);
+    };
+  });
+
+  $("auto-restore-switch").onchange = (e) => {
+    appState.autoRestoreOnTarget = e.target.checked;
+    api("/api/run/options", { auto_restore_on_target: appState.autoRestoreOnTarget }).catch(() => {});
+  };
   $("natural-switch").onchange = (e) => {
     appState.naturalVariation = e.target.checked;
     api("/api/run/options", { natural_variation: appState.naturalVariation }).catch(() => {});
+  };
+  $("lap-offset-switch").onchange = (e) => {
+    appState.lapLaneOffset = e.target.checked;
+    api("/api/run/options", { lap_lane_offset: appState.lapLaneOffset }).catch(() => {});
+  };
+  $("occ-pause-switch").onchange = (e) => {
+    appState.occasionalPause = e.target.checked;
+    api("/api/run/options", { occasional_pause: appState.occasionalPause }).catch(() => {});
   };
   $("follow-switch").onchange = (e) => {
     appState.followRunner = e.target.checked;
@@ -1616,17 +2070,23 @@ async function init() {
     if (appState.busy) return;
     appState.busy = true;
     updateControls();
-    showFeedback("正在启动模拟跑步…");
+    showFeedback(`正在启动模拟${transportVerb()}…`);
     try {
       await api("/api/run/start", {
         speed_kmh: appState.speedKmh,
         loop_mode: appState.loopMode,
         natural_variation: appState.naturalVariation,
+        transport_mode: appState.transportMode,
+        target_distance_m: appState.targetDistanceM,
+        target_duration_s: appState.targetDurationS,
+        auto_restore_on_target: appState.autoRestoreOnTarget,
+        lap_lane_offset: appState.lapLaneOffset,
+        occasional_pause: appState.occasionalPause,
       });
       showFeedback("");
       await pollState();
     } catch (e) {
-      showFeedback(`无法启动模拟跑步：${e.message}`, true);
+      showFeedback(`无法启动模拟${transportVerb()}：${e.message}`, true);
     } finally {
       appState.busy = false;
       updateControls();
@@ -1671,7 +2131,7 @@ async function init() {
   $("run-stop-btn").onclick = stopAll;
   $("hud-stop-btn").onclick = stopAll;
 
-  // Setup Guide Modal wiring (native <dialog> + modern-web-guidance fallbacks)
+  // Setup Guide Modal wiring
   const guideDialog = $("setup-guide-dialog");
   $("guide-open-btn").onclick = () => openSetupGuide();
   $("footer-guide-btn").onclick = () => openSetupGuide();
@@ -1692,30 +2152,91 @@ async function init() {
     runHelperAction("/api/android/open_dev_options", "正在手机上打开开发者选项…", true);
   $("guide-refresh-btn").onclick = () =>
     runHelperAction("/api/device/refresh", "正在重新检测已连接的 iPhone / Android 设备…", true);
+  wireModalDialog(guideDialog);
 
-  if (guideDialog) {
-    guideDialog.addEventListener("close", () => {
-      guideDialog.returnValue = "";
-    });
-    guideDialog.addEventListener("cancel", (event) => {
-      if (!supportsTopLayerExit()) {
-        event.preventDefault();
-        closeTopLayer(guideDialog);
-      }
-    });
-    // Fallback for engines without native <dialog closedby="any">
-    if (!("closedBy" in HTMLDialogElement.prototype)) {
-      const isOutside = (e) => {
-        const r = guideDialog.getBoundingClientRect();
-        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-      };
-      let pressedOutside = false;
-      guideDialog.addEventListener("pointerdown", (e) => { pressedOutside = isOutside(e); });
-      guideDialog.addEventListener("pointerup", (e) => {
-        if (pressedOutside && isOutside(e)) closeTopLayer(guideDialog);
-      });
+  // Wireless Connection Modal wiring
+  const wifiDialog = $("wifi-dialog");
+  $("wifi-open-btn").onclick = () => openWifiDialog();
+  $("wifi-close-x").onclick = () => closeTopLayer(wifiDialog);
+  $("wifi-and-enable-btn").onclick = async () => {
+    const usbAnd = (lastDeviceState?.devices || []).find((d) => d.platform === "android" && d.connection_type !== "wifi");
+    showWifiFeedback("正在将 USB 安卓切换为局域网无线 ADB…");
+    try {
+      const res = await api("/api/android/enable_wifi", { serial: usbAnd?.serial || "" });
+      if (res.address) $("wifi-and-addr").value = res.address;
+      showWifiFeedback(res.message || (res.ok ? "已开启无线连接" : "开启失败"), !res.ok);
+      await pollState();
+    } catch (e) {
+      showWifiFeedback(e.message, true);
     }
-  }
+  };
+  $("wifi-and-disconnect-btn").onclick = async () => {
+    const addr = $("wifi-and-addr").value.trim();
+    showWifiFeedback("正在断开安卓无线连接…");
+    try {
+      const res = await api("/api/android/disconnect_wifi", { address: addr });
+      showWifiFeedback(res.message || "已断开无线连接", !res.ok);
+      await pollState();
+    } catch (e) {
+      showWifiFeedback(e.message, true);
+    }
+  };
+  $("wifi-and-connect-btn").onclick = async () => {
+    const addr = $("wifi-and-addr").value.trim();
+    const pairCode = $("wifi-and-pair").value.trim();
+    if (!addr) {
+      showWifiFeedback("请先输入手机的 IP:端口（如 192.168.1.88:5555）", true);
+      return;
+    }
+    showWifiFeedback(pairCode ? `正在与 ${addr} 无线配对…` : `正在无线连接 ${addr}…`);
+    try {
+      const res = await api("/api/android/connect_wifi", { address: addr, pair_code: pairCode });
+      if (res.ok && pairCode) $("wifi-and-pair").value = "";
+      showWifiFeedback(res.message || (res.ok ? "无线连接成功" : "无线连接失败"), !res.ok);
+      await pollState();
+    } catch (e) {
+      showWifiFeedback(e.message, true);
+    }
+  };
+  $("wifi-ios-enable-btn").onclick = async () => {
+    const iosDev = (lastDeviceState?.devices || []).find((d) => d.platform === "ios");
+    showWifiFeedback("正在为 iPhone 开启局域网 Wi-Fi 连接…");
+    try {
+      const res = await api("/api/ios/enable_wifi", { serial: iosDev?.serial || "" });
+      showWifiFeedback(res.message || (res.ok ? "已开启 iPhone Wi-Fi 无线连接" : "开启失败"), !res.ok);
+      await pollState();
+    } catch (e) {
+      showWifiFeedback(e.message, true);
+    }
+  };
+  $("wifi-refresh-btn").onclick = async () => {
+    showWifiFeedback("正在刷新 USB 与局域网设备列表…");
+    try {
+      const info = await api("/api/device/refresh", {});
+      updateDeviceStatus(info);
+      const count = (info.devices || []).length;
+      showWifiFeedback(count ? `当前共检测到 ${count} 台设备（${(info.devices || []).map((d) => `${d.name || d.platform}${d.connection_type === "wifi" ? "[Wi-Fi]" : "[USB]"}`).join("、")}）` : "当前未检测到可用设备", count === 0);
+    } catch (e) {
+      showWifiFeedback(e.message, true);
+    }
+  };
+  wireModalDialog(wifiDialog);
+
+  // Check Updates Modal wiring
+  const updateDialog = $("update-dialog");
+  $("update-open-btn").onclick = () => openUpdateDialog();
+  $("update-close-x").onclick = () => closeTopLayer(updateDialog);
+  $("update-recheck-btn").onclick = () => checkUpdatesNow();
+  $("update-download-btn").onclick = async () => {
+    const url = $("update-download-btn").dataset.url;
+    if (!url) return;
+    try {
+      await api("/api/open_url", { url });
+    } catch (e) {
+      window.open(url, "_blank", "noopener");
+    }
+  };
+  wireModalDialog(updateDialog);
 
   setInterval(pollState, 900);
 }

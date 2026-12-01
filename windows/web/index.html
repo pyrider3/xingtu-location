@@ -32,15 +32,26 @@
     <!-- Top-Right Map Style & Utility Pills -->
     <div class="top-right-hud">
       <div class="floating-pill style-pill" role="radiogroup" aria-label="地图样式">
-        <button class="hud-map-btn" type="button" data-map-style="dark" aria-pressed="true">暗夜</button>
+        <button class="hud-map-btn" type="button" data-map-style="amap" aria-pressed="false">高德</button>
+        <button class="hud-map-btn" type="button" data-map-style="amap_dark" aria-pressed="true">高德暗夜</button>
+        <button class="hud-map-btn" type="button" data-map-style="dark" aria-pressed="false">暗夜</button>
         <button class="hud-map-btn" type="button" data-map-style="voyager" aria-pressed="false">极简</button>
         <button class="hud-map-btn" type="button" data-map-style="osm" aria-pressed="false">标准</button>
         <button class="hud-map-btn" type="button" data-map-style="satellite" aria-pressed="false">卫星</button>
       </div>
       <div class="floating-pill util-pill">
+        <button id="wifi-open-btn" class="hud-map-btn guide-pill-btn" type="button" title="安卓 / iPhone 局域网无线连接">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.6a10 10 0 0 1 14 0"/><path d="M8.5 16.1a5 5 0 0 1 7 0"/><circle cx="12" cy="19.5" r="1" fill="currentColor" stroke="none"/></svg>
+          <span>无线</span>
+        </button>
         <button id="guide-open-btn" class="hud-map-btn guide-pill-btn" type="button" title="新手连接向导（iPhone 开发者模式 / 安卓设置）">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.6 2.6 0 0 1 5 .8c0 1.7-2.5 2.1-2.5 3.7"/><circle cx="12" cy="17.2" r="0.8" fill="currentColor" stroke="none"/></svg>
-          <span>连接向导</span>
+          <span>向导</span>
+        </button>
+        <button id="update-open-btn" class="hud-map-btn guide-pill-btn update-btn" type="button" title="检查软件更新">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+          <span>更新</span>
+          <span id="update-dot" class="update-dot" hidden aria-hidden="true"></span>
         </button>
         <button id="theme-toggle-btn" class="hud-map-btn" type="button" title="切换深色/浅色界面" aria-label="切换深色或浅色界面">
           <svg class="icon icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
@@ -102,7 +113,7 @@
           </button>
           <button id="mode-run-btn" class="seg-btn" type="button" role="tab" aria-selected="false" data-mode="run">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="14.5" cy="4.5" r="1.8"/><path d="M7.5 11.5 10.5 9l3.2 1.2 2.8-2.2M10.5 9 9 14l4.5 2.2L12 21M9 14 5.5 17.5M13.5 10.2 16 14l3 1"/></svg>
-            <span>模拟跑步</span>
+            <span>模拟运动</span>
           </button>
         </div>
       </header>
@@ -120,7 +131,8 @@
         <!-- Search Pill -->
         <form id="search-form" class="search-pill">
           <svg class="icon search-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-          <input id="search-input" class="search-input" type="search" placeholder="搜索城市、公园、校园或街道…" autocomplete="off" aria-label="搜索地点">
+          <input id="search-input" class="search-input" type="search" placeholder="搜索地点，或直接粘贴 纬度,经度…" autocomplete="off" aria-label="搜索地点或输入经纬度">
+          <button id="search-provider-btn" class="chip-btn search-src-btn" type="button" title="切换搜索源（国内中文 POI / OSM 全球）">国内</button>
           <button id="search-btn" class="chip-btn" type="submit">搜索</button>
         </form>
 
@@ -187,8 +199,13 @@
           <!-- Route Builder Card -->
           <div class="card">
             <div class="card-head">
-              <span class="section-title">跑步路线规划</span>
+              <span class="section-title">运动模式与路线规划</span>
               <span class="muted-note">右键节点可删除</span>
+            </div>
+            <div class="segmented transport-switch" role="radiogroup" aria-label="出行与运动模式">
+              <button class="seg-btn transport-btn active" type="button" data-transport="run" aria-pressed="true">步行/跑步</button>
+              <button class="seg-btn transport-btn" type="button" data-transport="bike" aria-pressed="false">骑行</button>
+              <button class="seg-btn transport-btn" type="button" data-transport="drive" aria-pressed="false">驾车</button>
             </div>
             <div class="metrics-grid-3">
               <div class="metric-tile">
@@ -240,9 +257,9 @@
             <div class="auto-loop-box">
               <div class="auto-head">
                 <svg class="icon accent-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.9 4.7L18.5 9.5l-4.6 1.8L12 16l-1.9-4.7L5.5 9.5l4.6-1.8L12 3Z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15Z"/></svg>
-                <span class="muted-note">一键生成周边跑道（以起点或屏幕中心为准）</span>
+                <span class="muted-note">一键生成周边环线（按当前出行方式匹配路网）</span>
               </div>
-              <div class="gen-row">
+              <div id="gen-row" class="gen-row">
                 <button class="chip-btn gen-btn" type="button" data-dist="400" data-kind="oval">400m操场</button>
                 <button class="chip-btn gen-btn" type="button" data-dist="1000" data-kind="road">1 km</button>
                 <button class="chip-btn gen-btn" type="button" data-dist="3000" data-kind="road">3 km</button>
@@ -252,17 +269,17 @@
             </div>
           </div>
 
-          <!-- Pace & Physics Card -->
+          <!-- Pace, Auto-Stop & Realism Card -->
           <div class="card">
             <div class="card-head">
-              <label for="speed-slider" class="section-title">配速与拟真控制</label>
+              <label for="speed-slider" class="section-title">速度、目标与拟真控制</label>
               <span id="speed-label" class="speed-sub tabular">11.0 km/h</span>
             </div>
             <div id="pace-label" class="pace-hero tabular">5'27"/km</div>
 
             <input id="speed-slider" class="pace-slider" type="range" min="3.0" max="20.0" step="0.1" value="11.0" aria-valuetext="11.0 公里每小时">
 
-            <div class="preset-row">
+            <div id="preset-row" class="preset-row">
               <button class="chip-btn speed-chip" type="button" data-speed="5">步行 5</button>
               <button class="chip-btn speed-chip" type="button" data-speed="8.5">慢跑 8.5</button>
               <button class="chip-btn speed-chip active-chip" type="button" data-speed="11">配速 11</button>
@@ -275,12 +292,47 @@
               <button class="seg-btn loop-btn" type="button" data-loop="pingpong" aria-pressed="false">往返折返</button>
             </div>
 
+            <!-- Target Auto-Stop Controls -->
+            <div class="goal-box">
+              <div class="card-head">
+                <span class="section-title">目标自动停表（0 表示不限）</span>
+              </div>
+              <div class="goal-grid">
+                <label class="goal-field">
+                  <span class="metric-label">目标距离 (km)</span>
+                  <input id="target-dist-input" class="goal-input tabular" type="number" min="0" max="500" step="0.1" value="0">
+                </label>
+                <label class="goal-field">
+                  <span class="metric-label">目标时长 (分钟)</span>
+                  <input id="target-min-input" class="goal-input tabular" type="number" min="0" max="600" step="1" value="0">
+                </label>
+              </div>
+              <div class="goal-quick-row">
+                <button class="chip-btn goal-preset" type="button" data-goal-km="0" data-goal-min="0">不限</button>
+                <button class="chip-btn goal-preset" type="button" data-goal-km="3" data-goal-min="0">3 km</button>
+                <button class="chip-btn goal-preset" type="button" data-goal-km="5" data-goal-min="0">5 km</button>
+                <button class="chip-btn goal-preset" type="button" data-goal-km="0" data-goal-min="20">20 分钟</button>
+              </div>
+            </div>
+
             <label class="switch-row compact">
-              <span class="muted-note">拟真步频与 GPS 微波动</span>
+              <span class="muted-note">达成目标后自动恢复真实定位</span>
+              <input id="auto-restore-switch" class="toggle-switch" type="checkbox" switch checked>
+            </label>
+            <label class="switch-row compact">
+              <span class="muted-note">拟真波动、起跑缓加速与 GPS 漂移</span>
               <input id="natural-switch" class="toggle-switch" type="checkbox" switch checked>
             </label>
             <label class="switch-row compact">
-              <span class="muted-note">地图视角跟随跑者</span>
+              <span class="muted-note">多圈跑道自然偏移（防轨迹重合）</span>
+              <input id="lap-offset-switch" class="toggle-switch" type="checkbox" switch checked>
+            </label>
+            <label class="switch-row compact">
+              <span class="muted-note">模拟偶发等红灯 / 短暂喘息停顿</span>
+              <input id="occ-pause-switch" class="toggle-switch" type="checkbox" switch>
+            </label>
+            <label class="switch-row compact">
+              <span class="muted-note">地图视角跟随移动目标</span>
               <input id="follow-switch" class="toggle-switch" type="checkbox" switch checked>
             </label>
           </div>
@@ -448,6 +500,89 @@
         <form method="dialog">
           <button class="cta-tonal compact-close" type="submit" value="close">我知道了</button>
         </form>
+      </footer>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Wireless Connection Dialog -->
+  <dialog id="wifi-dialog" class="guide-dialog" closedby="any" aria-labelledby="wifi-dialog-title">
+    <div class="guide-shell">
+      <header class="guide-header">
+        <div>
+          <h1 id="wifi-dialog-title" class="guide-title">局域网无线连接</h1>
+          <p class="muted-note guide-subtitle">手机与电脑处于同一 Wi-Fi 下即可免数据线控制</p>
+        </div>
+        <button id="wifi-close-x" class="icon-btn" type="button" aria-label="关闭无线连接窗口" autofocus>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </header>
+
+      <div id="wifi-feedback" class="feedback-banner" role="status" hidden></div>
+
+      <div class="guide-body">
+        <div class="wifi-section card">
+          <div class="card-head">
+            <span class="section-title">Android 安卓无线 ADB</span>
+            <span class="muted-note">同 Wi-Fi 下免插线</span>
+          </div>
+          <p class="muted-note">方式一：先用数据线连接安卓手机并授权调试，点下方按钮一键切换到无线连接，成功后即可拔线：</p>
+          <div class="step-actions">
+            <button id="wifi-and-enable-btn" class="cta-primary compact-cta" type="button">USB 一键切为无线连接</button>
+            <button id="wifi-and-disconnect-btn" class="chip-btn" type="button">断开无线连接</button>
+          </div>
+          <p class="muted-note" style="margin-top:8px;">方式二：直接输入手机「开发者选项 → 无线调试」中的 IP:端口（首次免线配对需填写 6 位配对码）：</p>
+          <div class="wifi-form-row">
+            <input id="wifi-and-addr" class="goal-input" type="text" placeholder="IP:端口，如 192.168.1.88:5555" autocomplete="off">
+            <input id="wifi-and-pair" class="goal-input wifi-code-input" type="text" placeholder="配对码(可选)" autocomplete="off">
+            <button id="wifi-and-connect-btn" class="chip-btn" type="button">连接 / 配对</button>
+          </div>
+        </div>
+
+        <div class="wifi-section card" style="margin-top:10px;">
+          <div class="card-head">
+            <span class="section-title">iPhone (iOS) 局域网无线连接</span>
+            <span class="muted-note">需先 USB 配对一次</span>
+          </div>
+          <p class="muted-note">先通过数据线连接并信任 iPhone，点下方按钮开启系统 Wi-Fi 同步。之后保持手机与电脑在同一 Wi-Fi，拔线后等待 3–8 秒即可自动无线发现。</p>
+          <div class="step-actions">
+            <button id="wifi-ios-enable-btn" class="cta-primary compact-cta" type="button">一键开启 iPhone 无线连接</button>
+          </div>
+        </div>
+      </div>
+
+      <footer class="guide-footer">
+        <button id="wifi-refresh-btn" class="chip-btn" type="button">刷新设备列表</button>
+        <form method="dialog">
+          <button class="cta-tonal compact-close" type="submit" value="close">关闭</button>
+        </form>
+      </footer>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Check Updates Dialog -->
+  <dialog id="update-dialog" class="guide-dialog update-dialog" closedby="any" aria-labelledby="update-dialog-title">
+    <div class="guide-shell">
+      <header class="guide-header">
+        <div>
+          <h1 id="update-dialog-title" class="guide-title">检查软件更新</h1>
+          <p id="update-version-sub" class="muted-note guide-subtitle">当前版本：v4.1.0</p>
+        </div>
+        <button id="update-close-x" class="icon-btn" type="button" aria-label="关闭更新窗口" autofocus>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </header>
+
+      <div id="update-status-box" class="feedback-banner" role="status">正在查询 GitHub Releases 最新版本…</div>
+      <div id="update-notes-box" class="update-notes" hidden></div>
+
+      <footer class="guide-footer">
+        <button id="update-recheck-btn" class="chip-btn" type="button">重新检查</button>
+        <div class="step-actions" style="margin-top:0;">
+          <button id="update-download-btn" class="cta-primary compact-cta" type="button" hidden>前往下载最新版本</button>
+          <form method="dialog">
+            <button class="cta-tonal compact-close" type="submit" value="close">关闭</button>
+          </form>
+        </div>
       </footer>
     </div>
   </dialog>

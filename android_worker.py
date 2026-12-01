@@ -205,10 +205,13 @@ def probe_android_devices() -> dict[str, Any]:
         if len(tokens) < 2:
             continue
         serial, state = tokens[0], tokens[1]
+        is_wifi = ":" in serial
+        conn_type = "wifi" if is_wifi else "usb"
         if state == "unauthorized":
             result["devices"].append({
                 "connected": True,
                 "platform": "android",
+                "connection_type": conn_type,
                 "serial": serial,
                 "state": "unauthorized",
                 "name": "Android 设备（待授权）",
@@ -227,6 +230,7 @@ def probe_android_devices() -> dict[str, Any]:
             result["devices"].append({
                 "connected": True,
                 "platform": "android",
+                "connection_type": conn_type,
                 "serial": serial,
                 "state": state,
                 "name": f"Android 设备（{state}）",
@@ -237,7 +241,7 @@ def probe_android_devices() -> dict[str, Any]:
                 "supports_cmd_location": False,
                 "mock_mode": "needs_setup",
                 "status_code": "android_offline",
-                "hint": "设备离线，请重新插拔数据线并切换 USB 模式为文件传输",
+                "hint": "设备离线，请重新插拔数据线或重连无线调试",
             })
             continue
 
@@ -246,17 +250,18 @@ def probe_android_devices() -> dict[str, Any]:
         ver = str(props.get("android_version", "") or "")
         installed, helper_allowed, _ = _inspect_mock_caps(serial)
         supports_cmd = sdk >= 31
+        conn_tag = "Wi-Fi 无线" if is_wifi else "USB"
 
         if helper_allowed:
             mock_mode = "helper_apk"
             status_code = "ready"
             ver_tag = f"Android {ver} · " if ver else ""
-            hint = f"{ver_tag}定位助手已就绪 · 点击开始即可模拟"
+            hint = f"{ver_tag}{conn_tag} · 定位助手已就绪"
         elif supports_cmd:
             mock_mode = "cmd_location"
             status_code = "ready"
             ver_tag = f"Android {ver} · " if ver else ""
-            hint = f"{ver_tag}USB 调试就绪（免安装直连 / 可选装助手）"
+            hint = f"{ver_tag}{conn_tag} 就绪（免安装直连 / 可装助手）"
         else:
             mock_mode = "needs_setup"
             status_code = "android_need_mock_app"
@@ -265,6 +270,7 @@ def probe_android_devices() -> dict[str, Any]:
         result["devices"].append({
             "connected": True,
             "platform": "android",
+            "connection_type": conn_type,
             "serial": serial,
             "state": "device",
             "name": props.get("name", "Android 手机"),
@@ -279,6 +285,124 @@ def probe_android_devices() -> dict[str, Any]:
         })
 
     return result
+
+
+def get_android_wifi_ip(serial: str) -> str:
+    """Return the LAN IPv4 address of an Android device over wlan0."""
+    import re as _re
+
+    for cmd in (
+        ["shell", "ip", "route"],
+        ["shell", "ip", "-f", "inet", "addr", "show", "wlan0"],
+    ):
+        try:
+            res = _run_adb(cmd, serial=serial, timeout=4.0)
+            text = res.stdout
+            # Look for 'src 192.168.x.x' or 'inet 192.168.x.x/24'
+            for pat in (r"\bsrc\s+(\d{1,3}(?:\.\d{1,3}){3})\b", r"\binet\s+(\d{1,3}(?:\.\d{1,3}){3})/"):
+                for m in _re.finditer(pat, text):
+                    ip = m.group(1)
+                    if not ip.startswith(("127.", "169.254.", "0.")):
+                        return ip
+        except Exception:
+            continue
+    return ""
+
+
+def enable_android_wifi(serial: str | None = None, port: int = 5555) -> dict[str, Any]:
+    """Switch a USB-connected Android device to ADB over Wi-Fi (tcpip 5555) and connect wirelessly."""
+    if resolve_adb() is None:
+        return {"ok": False, "message": "未找到 ADB 工具，无法开启安卓无线连接"}
+    probe = probe_android_devices()
+    usb_target = None
+    for dev in probe.get("devices", []):
+        if dev.get("state") != "device":
+            continue
+        if serial and dev.get("serial") == serial and ":" not in str(dev["serial"]):
+            usb_target = str(dev["serial"])
+            break
+        if not serial and ":" not in str(dev.get("serial", "")):
+            usb_target = str(dev["serial"])
+            break
+    if not usb_target:
+        return {
+            "ok": False,
+            "message": "请先用数据线连接安卓手机并允许 USB 调试，再点击「一键切为无线连接」；或直接输入手机无线调试 IP:端口。",
+        }
+
+    ip = get_android_wifi_ip(usb_target)
+    if not ip:
+        return {
+            "ok": False,
+            "message": "未检测到手机 Wi-Fi 地址：请先将安卓手机与电脑连接到同一个 Wi-Fi 局域网。",
+        }
+
+    try:
+        r_tcp = _run_adb(["tcpip", str(port)], serial=usb_target, timeout=8.0)
+        if r_tcp.returncode != 0:
+            err = (r_tcp.stderr + " " + r_tcp.stdout).strip()
+            return {"ok": False, "message": f"开启无线 ADB 端口失败：{err}"}
+        time.sleep(1.3)
+        addr = f"{ip}:{port}"
+        r_conn = _run_adb(["connect", addr], timeout=8.0)
+        out = (r_conn.stdout + " " + r_conn.stderr).strip()
+        if "connected to" in out.lower():
+            return {
+                "ok": True,
+                "address": addr,
+                "ip": ip,
+                "message": f"安卓局域网无线连接已就绪（{addr}）！现在可以直接拔掉数据线继续使用。",
+            }
+        return {"ok": False, "message": f"连接 {addr} 失败（请确认手机和电脑在同一局域网且未开启 AP 隔离）：{out}"}
+    except Exception as exc:
+        return {"ok": False, "message": f"开启无线连接出错：{exc}"}
+
+
+def connect_android_wifi(address: str, pair_code: str = "") -> dict[str, Any]:
+    """Connect (or pair on Android 11+ Wireless Debugging) to an Android device over LAN Wi-Fi."""
+    if resolve_adb() is None:
+        return {"ok": False, "message": "未找到 ADB 工具"}
+    addr = address.strip()
+    if not addr:
+        return {"ok": False, "message": "请输入安卓手机的 IP:端口（如 192.168.1.88:5555）"}
+    code = pair_code.strip()
+
+    try:
+        if code:
+            if ":" not in addr:
+                return {"ok": False, "message": "无线配对需要同时填写 IP 和配对端口（如 192.168.1.88:37123）"}
+            r_pair = _run_adb(["pair", addr, code], timeout=12.0)
+            out = (r_pair.stdout + " " + r_pair.stderr).strip()
+            if r_pair.returncode == 0 and "successfully paired" in out.lower():
+                return {
+                    "ok": True,
+                    "paired": True,
+                    "message": "无线调试配对成功！请将手机「无线调试」页面显示的连接 IP:端口 填入上方（留空配对码）点连接即可。",
+                }
+            return {"ok": False, "message": f"无线配对失败：{out or '请检查配对端口和 6 位配对码'}"}
+
+        if ":" not in addr:
+            addr = f"{addr}:5555"
+        r_conn = _run_adb(["connect", addr], timeout=10.0)
+        out = (r_conn.stdout + " " + r_conn.stderr).strip()
+        if "connected to" in out.lower():
+            return {"ok": True, "address": addr, "message": f"已通过无线局域网连接到 {addr}！"}
+        return {"ok": False, "message": f"连接 {addr} 失败：{out or '请确认手机已开启无线调试且在同一局域网'}"}
+    except Exception as exc:
+        return {"ok": False, "message": f"无线连接异常：{exc}"}
+
+
+def disconnect_android_wifi(address: str = "") -> dict[str, Any]:
+    """Disconnect one or all wireless ADB connections."""
+    if resolve_adb() is None:
+        return {"ok": False, "message": "未找到 ADB 工具"}
+    try:
+        args = ["disconnect", address.strip()] if address.strip() else ["disconnect"]
+        res = _run_adb(args, timeout=6.0)
+        out = (res.stdout + " " + res.stderr).strip()
+        return {"ok": res.returncode == 0, "message": f"已断开安卓无线连接{('：' + out) if out else ''}"}
+    except Exception as exc:
+        return {"ok": False, "message": f"断开无线连接失败：{exc}"}
 
 
 def open_android_dev_options(serial: str | None = None) -> dict[str, Any]:

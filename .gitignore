@@ -11,3 +11,4 @@ android-helper/dist/
 *.zip
 *.apk
 *.exe
+build_meta.json

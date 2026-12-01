@@ -90,6 +90,8 @@ async def probe_usbmux_device() -> dict[str, Any]:
     base: dict[str, Any] = {
         "connected": False,
         "platform": "ios",
+        "connection_type": "usb",
+        "wifi_enabled": None,
         "serial": "",
         "name": "",
         "ios_version": "",
@@ -116,12 +118,16 @@ async def probe_usbmux_device() -> dict[str, Any]:
         return base
 
     usb_devices = [d for d in devices if getattr(d, "is_usb", True)]
-    target = usb_devices[0] if usb_devices else (devices[0] if devices else None)
+    net_devices = [d for d in devices if not getattr(d, "is_usb", True)]
+    target = usb_devices[0] if usb_devices else (net_devices[0] if net_devices else None)
     if target is None:
         return base
 
+    is_usb = bool(getattr(target, "is_usb", True))
+    conn_type = "usb" if is_usb else "wifi"
     serial = str(getattr(target, "serial", "") or "")
     base["connected"] = True
+    base["connection_type"] = conn_type
     base["serial"] = serial
     base["name"] = "iPhone"
 
@@ -185,9 +191,15 @@ async def probe_usbmux_device() -> dict[str, Any]:
         else:
             base["dev_mode_enabled"] = True
 
+        try:
+            base["wifi_enabled"] = bool(await asyncio.wait_for(ld.get_enable_wifi_connections(), timeout=1.5))
+        except Exception:
+            base["wifi_enabled"] = None
+
         base["status_code"] = "ready"
         ver_tag = f"iOS {base['ios_version']} · " if base["ios_version"] else ""
-        base["hint"] = f"{ver_tag}USB 就绪 · 点击开始即可模拟"
+        conn_lbl = "Wi-Fi 无线就绪" if base["connection_type"] == "wifi" else "USB 就绪"
+        base["hint"] = f"{ver_tag}{conn_lbl} · 点击开始即可模拟"
         return base
     finally:
         try:
@@ -313,6 +325,46 @@ async def reveal_ios_developer_mode(serial: str | None = None) -> dict[str, Any]
     except Exception as exc:
         code, msg = classify_ios_error(exc)
         return {"ok": False, "status_code": code, "message": msg}
+    finally:
+        try:
+            await asyncio.wait_for(ld.close(), timeout=1.5)
+        except Exception:
+            pass
+
+
+async def enable_ios_wifi(serial: str | None = None) -> dict[str, Any]:
+    """Enable Wi-Fi lockdown sync on a USB-connected iPhone so it can be controlled wirelessly on LAN."""
+    try:
+        ld = await asyncio.wait_for(
+            create_using_usbmux(serial=serial or None, autopair=True, pair_timeout=20.0),
+            timeout=23.0,
+        )
+    except asyncio.TimeoutError:
+        return {
+            "ok": False,
+            "message": "等待信任超时：请先用数据线连接并解锁 iPhone，点击信任后再开启无线连接。",
+        }
+    except Exception as exc:
+        _, msg = classify_ios_error(exc)
+        return {"ok": False, "message": msg}
+
+    try:
+        await asyncio.wait_for(ld.set_enable_wifi_connections(True), timeout=5.0)
+        enabled = bool(await asyncio.wait_for(ld.get_enable_wifi_connections(), timeout=3.0))
+        name = str((getattr(ld, "all_values", {}) or {}).get("DeviceName") or "iPhone")
+        return {
+            "ok": enabled,
+            "wifi_enabled": enabled,
+            "message": (
+                f"已为 {name} 开启局域网 Wi-Fi 连接！保持手机与电脑在同一 Wi-Fi 下，"
+                "拔掉数据线后等待 3–8 秒即可自动无线发现（首次无线连接需保持屏幕解锁）。"
+                if enabled
+                else "未能确认开启 Wi-Fi 连接，请检查手机是否已解锁并重试。"
+            ),
+        }
+    except Exception as exc:
+        _, msg = classify_ios_error(exc)
+        return {"ok": False, "message": f"开启 iPhone 无线连接失败：{msg}"}
     finally:
         try:
             await asyncio.wait_for(ld.close(), timeout=1.5)
@@ -482,6 +534,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.get("ok") else 1
     if "--reveal-dev-mode" in args:
         res = asyncio.run(reveal_ios_developer_mode(serial))
+        emit(res)
+        return 0 if res.get("ok") else 1
+    if "--enable-wifi" in args:
+        res = asyncio.run(enable_ios_wifi(serial))
         emit(res)
         return 0 if res.get("ok") else 1
     if "--clear-once" in args:

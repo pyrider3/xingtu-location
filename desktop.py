@@ -6,10 +6,8 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-import time
+import webbrowser
 from pathlib import Path
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
 
 import gi
 
@@ -22,15 +20,21 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 from app import (
     APP_DIR,
     LocationSimulation,
+    connect_android_wifi,
+    disconnect_android_wifi,
+    enable_android_wifi,
+    enable_ios_wifi,
     open_android_dev_options,
     pair_ios_device,
     probe_devices,
     reveal_ios_developer_mode,
     setup_android_device,
 )
+from geo import PlaceSearch
 from icons import icon_widget, make_icon_texture, set_icon
-from map_view import MAP_STYLES, MapView, USER_AGENT, unproject
+from map_view import MAP_STYLES, MapView
 from routing import (
+    TRANSPORT_MODES,
     RoadRouter,
     RouteTrack,
     RunSnapshot,
@@ -38,32 +42,37 @@ from routing import (
     format_distance,
     format_duration,
     format_pace,
+    format_speed_metric,
     generate_oval_track,
     generate_road_loop,
     haversine_distance,
     parse_gpx,
+    transport_osrm_profile,
 )
+from updater import APP_VERSION, check_for_updates
 
-GEOCODER = "https://nominatim.openstreetmap.org/search"
 DATA_DIR = Path(GLib.get_user_data_dir()) / "xingtu-location"
 HISTORY_PATH = DATA_DIR / "recent.json"
 PREFS_PATH = DATA_DIR / "prefs.json"
 RECENT_LIMIT = 10
 
-SPEED_PRESETS = [
-    ("步行", 5.0),
-    ("慢跑", 8.5),
-    ("配速", 11.0),
-    ("冲刺", 15.0),
-]
-
-LOOP_PRESETS = [
-    ("400m操场", 400.0, "oval"),
-    ("1 km", 1000.0, "road"),
-    ("3 km", 3000.0, "road"),
-    ("5 km", 5000.0, "road"),
-    ("10 km", 10000.0, "road"),
-]
+TRANSPORT_UI: dict[str, dict] = {
+    "run": {
+        "verb": "跑步",
+        "presets": [("步行", 5.0), ("慢跑", 8.5), ("配速", 11.0), ("冲刺", 15.0)],
+        "loops": [("400m操场", 400.0, "oval"), ("1 km", 1000.0, "road"), ("3 km", 3000.0, "road"), ("5 km", 5000.0, "road"), ("10 km", 10000.0, "road")],
+    },
+    "bike": {
+        "verb": "骑行",
+        "presets": [("休闲", 14.0), ("通勤", 20.0), ("公路", 28.0), ("冲刺", 36.0)],
+        "loops": [("3 km", 3000.0, "road"), ("5 km", 5000.0, "road"), ("10 km", 10000.0, "road"), ("20 km", 20000.0, "road")],
+    },
+    "drive": {
+        "verb": "驾车",
+        "presets": [("城区", 30.0), ("主干", 50.0), ("快速", 80.0), ("高速", 110.0)],
+        "loops": [("5 km", 5000.0, "road"), ("10 km", 10000.0, "road"), ("20 km", 20000.0, "road"), ("30 km", 30000.0, "road")],
+    },
+}
 
 CSS_TEMPLATE = """
 window.xingtu-root {
@@ -621,6 +630,36 @@ scrollbar slider {
     border-radius: 999px;
     background-color: @scrollbar;
 }
+
+.goal-box {
+    background-color: @surface_muted;
+    border: 1px solid @card_border;
+    border-radius: 12px;
+    padding: 8px 10px;
+}
+
+spinbutton.goal-spin,
+entry.wifi-entry {
+    background-color: @card_bg;
+    border: 1px solid @card_border;
+    border-radius: 9px;
+    color: @text_primary;
+    min-height: 30px;
+    font-size: 12px;
+}
+
+.update-notes {
+    background-color: @surface_muted;
+    border: 1px solid @card_border;
+    border-radius: 12px;
+    padding: 10px 12px;
+    font-size: 12px;
+    color: @text_secondary;
+}
+
+button.hud-map-btn.has-update {
+    color: @accent;
+}
 """
 
 DARK_VARS = """
@@ -762,11 +801,18 @@ def load_history() -> list[dict]:
 def load_prefs(default_dark: bool) -> dict:
     defaults = {
         "dark": default_dark,
-        "map_style": "dark" if default_dark else "voyager",
-        "speed_kmh": 10.0,
+        "map_style": "amap_dark" if default_dark else "amap",
+        "search_provider": "cn",
+        "transport_mode": "run",
+        "speed_kmh": 11.0,
         "loop_mode": "loop",
         "snap_to_road": True,
         "natural_variation": True,
+        "lap_lane_offset": True,
+        "occasional_pause": False,
+        "target_distance_m": 0.0,
+        "target_duration_s": 0.0,
+        "auto_restore_on_target": True,
         "follow_runner": True,
     }
     try:
@@ -776,7 +822,11 @@ def load_prefs(default_dark: bool) -> dict:
     except (OSError, ValueError):
         pass
     if defaults["map_style"] not in MAP_STYLES:
-        defaults["map_style"] = "dark" if defaults["dark"] else "voyager"
+        defaults["map_style"] = "amap_dark" if defaults["dark"] else "amap"
+    if defaults["search_provider"] not in ("cn", "osm"):
+        defaults["search_provider"] = "cn"
+    if defaults["transport_mode"] not in TRANSPORT_MODES:
+        defaults["transport_mode"] = "run"
     return defaults
 
 
@@ -788,29 +838,6 @@ def save_prefs(prefs: dict) -> None:
         tmp.replace(PREFS_PATH)
     except OSError:
         pass
-
-
-class PlaceSearch:
-    def __init__(self):
-        self.cache: dict[str, list[dict]] = {}
-        self.last_request = float("-inf")
-
-    def search(self, query: str) -> list[dict]:
-        key = query.casefold()
-        if key in self.cache:
-            return self.cache[key]
-        time.sleep(max(0.0, 1.0 - (time.monotonic() - self.last_request)))
-        self.last_request = time.monotonic()
-        params = urlencode({"format": "json", "limit": 5, "q": query, "accept-language": "zh-CN"})
-        request = Request(f"{GEOCODER}?{params}", headers={"User-Agent": USER_AGENT})
-        with urlopen(request, timeout=10) as response:
-            matches = json.load(response)
-        places = normalized_places([
-            {"lat": float(place["lat"]), "lon": float(place["lon"]), "name": place["display_name"]}
-            for place in matches
-        ])
-        self.cache[key] = places
-        return places
 
 
 class Window(Adw.ApplicationWindow):
@@ -829,6 +856,7 @@ class Window(Adw.ApplicationWindow):
         self.simulation = LocationSimulation(
             on_state_change=lambda: GLib.idle_add(self._on_sim_state),
             on_run_tick=lambda snap: GLib.idle_add(self._on_run_tick, snap),
+            on_auto_finish=lambda reason, cleared: GLib.idle_add(self._on_auto_finish, reason, cleared),
         )
         self.history = load_history()
         self.search = PlaceSearch()
@@ -851,7 +879,7 @@ class Window(Adw.ApplicationWindow):
             "devices": [],
             "device_name": "",
             "status_code": "disconnected",
-            "hint": "支持 iPhone 与 Android USB 连接",
+            "hint": "支持 iPhone 与 Android USB / 无线连接",
             "ios_driver_missing": False,
             "adb_available": False,
             "helper_apk_available": False,
@@ -865,11 +893,25 @@ class Window(Adw.ApplicationWindow):
         self._guide_stack: Gtk.Stack | None = None
         self._guide_tab_ios: Gtk.ToggleButton | None = None
         self._guide_tab_and: Gtk.ToggleButton | None = None
+        self._wifi_window: Gtk.Window | None = None
+        self._wifi_feedback: Gtk.Label | None = None
+        self._wifi_addr_entry: Gtk.Entry | None = None
+        self._wifi_pair_entry: Gtk.Entry | None = None
+        self._update_window: Gtk.Window | None = None
+        self._update_status_lbl: Gtk.Label | None = None
+        self._update_sub_lbl: Gtk.Label | None = None
+        self._update_notes_lbl: Gtk.Label | None = None
+        self._update_notes_scroll: Gtk.ScrolledWindow | None = None
+        self._update_dl_btn: Gtk.Button | None = None
+        self._update_recheck_btn: Gtk.Button | None = None
+        self.update_info: dict | None = None
         self.searching = False
         self.needs_restore = False
         self.dock_collapsed = False
 
-        # Running route planning state
+        # Search & motion planning state
+        self.search_provider = str(self.prefs["search_provider"])
+        self.transport_mode = str(self.prefs["transport_mode"])
         self.waypoints: list[tuple[float, float]] = []
         self.route_path: list[tuple[float, float]] = []
         self.route_track = RouteTrack([])
@@ -877,10 +919,16 @@ class Window(Adw.ApplicationWindow):
         self.snapping_route = False
         self.snap_to_road = bool(self.prefs["snap_to_road"])
         self.natural_variation = bool(self.prefs["natural_variation"])
+        self.lap_lane_offset = bool(self.prefs["lap_lane_offset"])
+        self.occasional_pause = bool(self.prefs["occasional_pause"])
+        self.target_distance_m = float(self.prefs["target_distance_m"])
+        self.target_duration_s = float(self.prefs["target_duration_s"])
+        self.auto_restore_on_target = bool(self.prefs["auto_restore_on_target"])
         self.follow_runner = bool(self.prefs["follow_runner"])
         self.speed_kmh = float(self.prefs["speed_kmh"])
         self.loop_mode = str(self.prefs["loop_mode"])
         self._updating_speed_ui = False
+        self._updating_goal_ui = False
 
         self._themed_icons: list[tuple[Gtk.Image, str, int, str]] = []
         self._history_icons: list[tuple[Gtk.Image, str, int, str]] = []
@@ -902,6 +950,7 @@ class Window(Adw.ApplicationWindow):
 
         self.timer = GLib.timeout_add_seconds(4, self._refresh_device)
         self._refresh_device()
+        GLib.timeout_add_seconds(4, self._bg_check_updates)
 
     # ---------- Theme & Icon Management ----------
 
@@ -1028,15 +1077,36 @@ class Window(Adw.ApplicationWindow):
         util_pill = hbox(2)
         util_pill.add_css_class("floating-pill")
 
+        wifi_btn = Gtk.Button()
+        wifi_btn.add_css_class("hud-map-btn")
+        wifi_btn.set_tooltip_text("安卓 / iPhone 局域网无线连接")
+        wifi_inner = hbox(5)
+        wifi_inner.append(self._register_icon(icon_widget("wifi", 15), "wifi", 15))
+        wifi_inner.append(make_label("无线"))
+        wifi_btn.set_child(wifi_inner)
+        wifi_btn.connect("clicked", lambda _: self._open_wifi_dialog())
+        util_pill.append(wifi_btn)
+
         guide_btn = Gtk.Button()
         guide_btn.add_css_class("hud-map-btn")
         guide_btn.set_tooltip_text("新手连接向导（iPhone 开发者模式 / 安卓设置）")
         guide_inner = hbox(5)
         guide_inner.append(self._register_icon(icon_widget("help", 15), "help", 15))
-        guide_inner.append(make_label("连接向导"))
+        guide_inner.append(make_label("向导"))
         guide_btn.set_child(guide_inner)
         guide_btn.connect("clicked", lambda _: self._open_setup_guide())
         util_pill.append(guide_btn)
+
+        self.update_btn = Gtk.Button()
+        self.update_btn.add_css_class("hud-map-btn")
+        self.update_btn.set_tooltip_text(f"检查软件更新（当前 v{APP_VERSION}）")
+        update_inner = hbox(5)
+        update_inner.append(self._register_icon(icon_widget("refresh", 14), "refresh", 14))
+        self.update_btn_lbl = make_label("更新")
+        update_inner.append(self.update_btn_lbl)
+        self.update_btn.set_child(update_inner)
+        self.update_btn.connect("clicked", lambda _: self._open_update_dialog())
+        util_pill.append(self.update_btn)
 
         theme_btn = Gtk.Button()
         theme_btn.add_css_class("hud-map-btn")
@@ -1138,7 +1208,7 @@ class Window(Adw.ApplicationWindow):
         run_content = hbox(6)
         run_content.set_halign(Gtk.Align.CENTER)
         run_content.append(self._register_icon(icon_widget("runner", 15), "runner", 15))
-        run_content.append(make_label("模拟跑步"))
+        run_content.append(make_label("模拟运动"))
         self.mode_run_btn.set_child(run_content)
         self.mode_run_btn.connect("toggled", self._on_mode_toggled, "run")
 
@@ -1177,9 +1247,14 @@ class Window(Adw.ApplicationWindow):
         self.entry = Gtk.Entry()
         self.entry.add_css_class("search-input")
         self.entry.set_hexpand(True)
-        self.entry.set_placeholder_text("搜索城市、公园、校园或街道…")
+        self.entry.set_placeholder_text("搜索地点，或直接粘贴 纬度,经度…")
         self.entry.connect("activate", self._on_search)
         search_pill.append(self.entry)
+        self.search_src_btn = Gtk.Button(label="国内" if self.search_provider == "cn" else "OSM")
+        self.search_src_btn.add_css_class("chip-btn")
+        self.search_src_btn.set_tooltip_text("点击切换搜索源（国内中文 POI / OSM 全球）")
+        self.search_src_btn.connect("clicked", self._toggle_search_provider)
+        search_pill.append(self.search_src_btn)
         self.search_btn = Gtk.Button(label="搜索")
         self.search_btn.add_css_class("chip-btn")
         self.search_btn.connect("clicked", self._on_search)
@@ -1367,12 +1442,30 @@ class Window(Adw.ApplicationWindow):
         route_card.add_css_class("card")
 
         r_head = hbox(6)
-        r_head.append(make_label("跑步路线规划", "section-title"))
+        r_head.append(make_label("运动模式与路线规划", "section-title"))
         sp = Gtk.Box()
         sp.set_hexpand(True)
         r_head.append(sp)
         r_head.append(make_label("右键节点可删除", "muted-note"))
         route_card.append(r_head)
+
+        # Transport mode switcher (run / bike / drive)
+        transport_seg = hbox(4)
+        transport_seg.add_css_class("segmented")
+        transport_seg.set_homogeneous(True)
+        self.transport_buttons: dict[str, Gtk.ToggleButton] = {}
+        first_tbtn = None
+        for key, meta in TRANSPORT_MODES.items():
+            b = Gtk.ToggleButton(label=str(meta["label"]))
+            if first_tbtn is None:
+                first_tbtn = b
+            else:
+                b.set_group(first_tbtn)
+            b.set_active(key == self.transport_mode)
+            b.connect("toggled", self._on_transport_toggled, key)
+            self.transport_buttons[key] = b
+            transport_seg.append(b)
+        route_card.append(transport_seg)
 
         # 3-column route summary tiles
         metrics_row = hbox(6)
@@ -1409,32 +1502,26 @@ class Window(Adw.ApplicationWindow):
         snap_row.append(self.snap_switch)
         route_card.append(snap_row)
 
-        # Quick Auto-Loop Generator
+        # Quick Auto-Loop Generator (rebuilt dynamically per transport mode)
         auto_box = vbox(5)
         auto_head = hbox(6)
         auto_head.append(self._register_icon(icon_widget("sparkles", 14), "sparkles", 14, "accent"))
-        auto_head.append(make_label("一键生成周边跑道（以起点或屏幕中心为准）", "muted-note"))
+        auto_head.append(make_label("一键生成周边环线（按当前出行方式匹配路网）", "muted-note"))
         auto_box.append(auto_head)
 
-        gen_row = hbox(5)
-        gen_row.set_homogeneous(True)
+        self.gen_row = hbox(5)
+        self.gen_row.set_homogeneous(True)
         self.gen_buttons: list[Gtk.Button] = []
-        for label, dist_m, kind in LOOP_PRESETS:
-            b = Gtk.Button(label=label)
-            b.add_css_class("chip-btn")
-            b.connect("clicked", self._generate_loop, dist_m, kind)
-            self.gen_buttons.append(b)
-            gen_row.append(b)
-        auto_box.append(gen_row)
+        auto_box.append(self.gen_row)
         route_card.append(auto_box)
         page.append(route_card)
 
-        # 2. Pace & Physics Card
+        # 2. Pace, Auto-Stop & Realism Card
         pace_card = vbox(8)
         pace_card.add_css_class("card")
 
         p_head = hbox(8)
-        p_head.append(make_label("配速与拟真控制", "section-title"))
+        p_head.append(make_label("速度、目标与拟真控制", "section-title"))
         sp2 = Gtk.Box()
         sp2.set_hexpand(True)
         p_head.append(sp2)
@@ -1442,28 +1529,25 @@ class Window(Adw.ApplicationWindow):
         p_head.append(self.speed_label)
         pace_card.append(p_head)
 
-        self.pace_label = make_label(format_pace(self.speed_kmh), "pace-hero")
+        self.pace_label = make_label(format_speed_metric(self.speed_kmh, self.transport_mode), "pace-hero")
         pace_card.append(self.pace_label)
 
-        # Speed slider (live adjustable!)
-        self.speed_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 3.0, 20.0, 0.1)
+        # Speed slider (live adjustable, range adapts to run/bike/drive)
+        t_cfg = TRANSPORT_MODES.get(self.transport_mode, TRANSPORT_MODES["run"])
+        self.speed_scale = Gtk.Scale.new_with_range(
+            Gtk.Orientation.HORIZONTAL, float(t_cfg["min_kmh"]), float(t_cfg["max_kmh"]), 0.1
+        )
         self.speed_scale.add_css_class("pace-slider")
         self.speed_scale.set_draw_value(False)
         self.speed_scale.set_value(self.speed_kmh)
         self.speed_scale.connect("value-changed", self._on_speed_changed)
         pace_card.append(self.speed_scale)
 
-        # Speed preset chips
-        preset_row = hbox(6)
-        preset_row.set_homogeneous(True)
+        # Speed preset chips (rebuilt per transport mode)
+        self.preset_row = hbox(6)
+        self.preset_row.set_homogeneous(True)
         self.speed_chips: list[tuple[Gtk.Button, float]] = []
-        for title, val in SPEED_PRESETS:
-            b = Gtk.Button(label=f"{title} {val:g}")
-            b.add_css_class("chip-btn")
-            b.connect("clicked", self._set_speed_preset, val)
-            self.speed_chips.append((b, val))
-            preset_row.append(b)
-        pace_card.append(preset_row)
+        pace_card.append(self.preset_row)
 
         # Loop mode segmented control
         loop_seg = hbox(4)
@@ -1483,10 +1567,53 @@ class Window(Adw.ApplicationWindow):
             loop_seg.append(b)
         pace_card.append(loop_seg)
 
+        # Target Auto-Stop Box
+        goal_box = vbox(6)
+        goal_box.add_css_class("goal-box")
+        goal_box.append(make_label("目标自动停表（0 表示不限）", "section-title"))
+        goal_inputs = hbox(8)
+        goal_inputs.set_homogeneous(True)
+
+        dist_col = vbox(3)
+        dist_col.append(make_label("目标距离 (km)", "metric-label"))
+        self.target_dist_spin = Gtk.SpinButton.new_with_range(0.0, 500.0, 0.1)
+        self.target_dist_spin.set_digits(1)
+        self.target_dist_spin.add_css_class("goal-spin")
+        self.target_dist_spin.set_value(round(self.target_distance_m / 1000.0, 2))
+        self.target_dist_spin.connect("value-changed", self._on_goal_spin_changed)
+        dist_col.append(self.target_dist_spin)
+        goal_inputs.append(dist_col)
+
+        dur_col = vbox(3)
+        dur_col.append(make_label("目标时长 (分钟)", "metric-label"))
+        self.target_min_spin = Gtk.SpinButton.new_with_range(0.0, 600.0, 1.0)
+        self.target_min_spin.set_digits(0)
+        self.target_min_spin.add_css_class("goal-spin")
+        self.target_min_spin.set_value(round(self.target_duration_s / 60.0))
+        self.target_min_spin.connect("value-changed", self._on_goal_spin_changed)
+        dur_col.append(self.target_min_spin)
+        goal_inputs.append(dur_col)
+        goal_box.append(goal_inputs)
+
+        goal_presets = hbox(5)
+        goal_presets.set_homogeneous(True)
+        self.goal_preset_btns: list[tuple[Gtk.Button, float, float]] = []
+        for lbl, km, mins in [("不限", 0.0, 0.0), ("3 km", 3.0, 0.0), ("5 km", 5.0, 0.0), ("20 分钟", 0.0, 20.0)]:
+            gb = Gtk.Button(label=lbl)
+            gb.add_css_class("chip-btn")
+            gb.connect("clicked", self._set_goal_preset, km, mins)
+            self.goal_preset_btns.append((gb, km, mins))
+            goal_presets.append(gb)
+        goal_box.append(goal_presets)
+        pace_card.append(goal_box)
+
         # Realism & Camera switches
         for title, initial, cb in [
-            ("拟真步频与 GPS 微波动", self.natural_variation, self._on_natural_toggled),
-            ("地图视角跟随跑者", self.follow_runner, self._on_follow_toggled),
+            ("达成目标后自动恢复真实定位", self.auto_restore_on_target, self._on_auto_restore_toggled),
+            ("拟真波动、起跑缓加速与 GPS 漂移", self.natural_variation, self._on_natural_toggled),
+            ("多圈跑道自然偏移（防轨迹重合）", self.lap_lane_offset, self._on_lap_offset_toggled),
+            ("模拟偶发等红灯 / 短暂喘息停顿", self.occasional_pause, self._on_occ_pause_toggled),
+            ("地图视角跟随移动目标", self.follow_runner, self._on_follow_toggled),
         ]:
             row = hbox(8)
             lbl = make_label(title, "muted-note")
@@ -1501,7 +1628,8 @@ class Window(Adw.ApplicationWindow):
 
         page.append(pace_card)
 
-        self._highlight_speed_chips()
+        self._rebuild_transport_ui(reset_speed=False)
+        self._highlight_goal_presets()
         return page
 
     def _build_run_ctas(self) -> Gtk.Box:
@@ -1511,7 +1639,9 @@ class Window(Adw.ApplicationWindow):
         rs_inner = hbox(8)
         rs_inner.set_halign(Gtk.Align.CENTER)
         rs_inner.append(self._register_icon(icon_widget("play", 15, "#ffffff"), "play", 15, "white"))
-        rs_inner.append(make_label("开始模拟跑步"))
+        verb = TRANSPORT_UI.get(self.transport_mode, TRANSPORT_UI["run"])["verb"]
+        self.run_start_label = make_label(f"开始模拟{verb}")
+        rs_inner.append(self.run_start_label)
         self.run_start_btn.set_child(rs_inner)
         self.run_start_btn.connect("clicked", self._start_run)
         run_btns.append(self.run_start_btn)
@@ -1639,17 +1769,22 @@ class Window(Adw.ApplicationWindow):
                 self._update_context_hint()
         return GLib.SOURCE_REMOVE
 
+    def _transport_verb(self, mode: str | None = None) -> str:
+        key = mode or self.transport_mode
+        return str(TRANSPORT_UI.get(key, TRANSPORT_UI["run"])["verb"])
+
     def _update_context_hint(self) -> None:
         if self.map.tile_state:
             self.map_note.set_text(self.map.tile_state)
             self.map_note.set_visible(True)
             return
+        verb = self._transport_verb()
         if self.mode == "pin":
             hint = "点击地图任意位置选择传送坐标"
         elif self.simulation.mode == "running":
-            hint = "模拟跑步进行中 · 可实时拖动左侧配速滑块"
+            hint = f"模拟{verb}进行中 · 可实时拖动左侧速度滑块"
         else:
-            hint = "点击地图添加跑步节点 · 拖动节点微调 · 右键删除"
+            hint = f"点击地图添加{verb}节点 · 拖动节点微调 · 右键删除"
         self.map_note.set_text(hint)
         self.map_note.set_visible(True)
 
@@ -1663,12 +1798,11 @@ class Window(Adw.ApplicationWindow):
 
     # ---------- Search ----------
 
-    def _clear_box(self, box: Gtk.Box) -> None:
-        while True:
-            child = box.get_first_child()
-            if child is None:
-                break
-            box.remove(child)
+    def _toggle_search_provider(self, _btn) -> None:
+        self.search_provider = "osm" if self.search_provider == "cn" else "cn"
+        self.prefs["search_provider"] = self.search_provider
+        save_prefs(self.prefs)
+        self.search_src_btn.set_label("国内" if self.search_provider == "cn" else "OSM")
 
     def _on_search(self, _widget) -> None:
         query = self.entry.get_text().strip()
@@ -1679,7 +1813,11 @@ class Window(Adw.ApplicationWindow):
         self._clear_box(self.results_card)
         self.results_card.append(make_label("正在搜索地点…", "muted-note"))
         self.results_card.set_visible(True)
-        spawn_worker(lambda: self.search.search(query), lambda places, err: self._search_done(query, places, err))
+        prov = self.search_provider
+        spawn_worker(
+            lambda: self.search.search(query, provider=prov),
+            lambda places, err: self._search_done(query, places, err),
+        )
 
     def _search_done(self, query: str, places, error) -> bool:
         if self.closing:
@@ -1691,11 +1829,12 @@ class Window(Adw.ApplicationWindow):
             self.results_card.set_visible(False)
             return GLib.SOURCE_REMOVE
         if error or not places:
-            msg = "搜索失败，请检查网络连接" if error else "没有找到匹配的地点"
+            msg = "搜索失败，请检查网络连接" if error else "没有找到匹配的地点，可切换搜索源或粘贴「纬度,经度」"
             self.results_card.append(make_label(msg, "muted-note"))
         else:
             head = hbox(6)
-            head.append(make_label("搜索结果", "metric-label"))
+            src_lbl = "国内" if self.search_provider == "cn" else "OSM"
+            head.append(make_label(f"搜索结果（{src_lbl}）", "metric-label"))
             s = Gtk.Box()
             s.set_hexpand(True)
             head.append(s)
@@ -1949,8 +2088,9 @@ class Window(Adw.ApplicationWindow):
         self._update_controls()
 
         self.snapping_route = True
+        profile = transport_osrm_profile(self.transport_mode)
         spawn_worker(
-            lambda: self.router.snap(waypoints, profile="foot"),
+            lambda: self.router.snap(waypoints, profile=profile),
             lambda path, err: self._route_snapped(seq, waypoints, path, err, fit),
         )
 
@@ -1977,7 +2117,7 @@ class Window(Adw.ApplicationWindow):
             return self.waypoints[0]
         if self.selected is not None:
             return self.selected["lat"], self.selected["lon"]
-        return unproject(self.map.x, self.map.y, self.map.zoom)
+        return self.map.get_center_wgs84()
 
     def _generate_loop(self, _btn, target_distance_m: float, kind: str) -> None:
         if self.simulation.mode == "running":
@@ -2001,9 +2141,10 @@ class Window(Adw.ApplicationWindow):
 
         self.snapping_route = True
         self._update_controls()
-        self._message(f"正在沿真实街道生成 {format_distance(target_distance_m)} 环线…")
+        profile = transport_osrm_profile(self.transport_mode)
+        self._message(f"正在沿路网生成 {format_distance(target_distance_m)} 环线…")
         spawn_worker(
-            lambda: generate_road_loop(anchor_lat, anchor_lon, target_distance_m, self.router),
+            lambda: generate_road_loop(anchor_lat, anchor_lon, target_distance_m, self.router, profile=profile),
             lambda res, err: self._loop_generated(seq, res, err),
         )
 
@@ -2089,7 +2230,61 @@ class Window(Adw.ApplicationWindow):
         except Exception as exc:
             self._message(f"导出失败：{exc}", warn=True)
 
-    # ---------- Speed & Physics Controls ----------
+    # ---------- Speed, Transport, Targets & Physics Controls ----------
+
+    def _on_transport_toggled(self, btn: Gtk.ToggleButton, mode: str) -> None:
+        if not btn.get_active() or mode == self.transport_mode:
+            return
+        if self.simulation.mode == "running":
+            return
+        self.transport_mode = mode
+        self.prefs["transport_mode"] = mode
+        save_prefs(self.prefs)
+        self._rebuild_transport_ui(reset_speed=True)
+        self._update_context_hint()
+        if len(self.waypoints) >= 2 and self.snap_to_road:
+            self._rebuild_route(fit=False)
+
+    def _rebuild_transport_ui(self, reset_speed: bool = False) -> None:
+        t_cfg = TRANSPORT_MODES.get(self.transport_mode, TRANSPORT_MODES["run"])
+        ui_cfg = TRANSPORT_UI.get(self.transport_mode, TRANSPORT_UI["run"])
+        min_v = float(t_cfg["min_kmh"])
+        max_v = float(t_cfg["max_kmh"])
+        step_v = 1.0 if self.transport_mode == "drive" else 0.1
+
+        self._updating_speed_ui = True
+        self.speed_scale.set_range(min_v, max_v)
+        self.speed_scale.set_increments(step_v, step_v * 5.0)
+        self._updating_speed_ui = False
+
+        # Rebuild speed preset chips
+        self._clear_box(self.preset_row)
+        self.speed_chips = []
+        for title, val in ui_cfg["presets"]:
+            b = Gtk.Button(label=f"{title} {val:g}")
+            b.add_css_class("chip-btn")
+            b.connect("clicked", self._set_speed_preset, val)
+            self.speed_chips.append((b, val))
+            self.preset_row.append(b)
+
+        # Rebuild quick loop buttons
+        self._clear_box(self.gen_row)
+        self.gen_buttons = []
+        editable = (not self.busy) and (self.simulation.mode != "running")
+        for label, dist_m, kind in ui_cfg["loops"]:
+            b = Gtk.Button(label=label)
+            b.add_css_class("chip-btn")
+            b.set_sensitive(editable)
+            b.connect("clicked", self._generate_loop, dist_m, kind)
+            self.gen_buttons.append(b)
+            self.gen_row.append(b)
+
+        start_lbl = getattr(self, "run_start_label", None)
+        if start_lbl is not None:
+            start_lbl.set_text(f"开始模拟{ui_cfg['verb']}")
+
+        next_speed = float(t_cfg["default_kmh"]) if reset_speed else max(min_v, min(max_v, self.speed_kmh))
+        self._apply_speed(next_speed, sync_slider=True)
 
     def _on_speed_changed(self, scale: Gtk.Scale) -> None:
         if self._updating_speed_ui:
@@ -2100,22 +2295,54 @@ class Window(Adw.ApplicationWindow):
         self._apply_speed(value, sync_slider=True)
 
     def _apply_speed(self, speed_kmh: float, sync_slider: bool) -> None:
-        self.speed_kmh = max(3.0, min(20.0, float(speed_kmh)))
+        t_cfg = TRANSPORT_MODES.get(self.transport_mode, TRANSPORT_MODES["run"])
+        self.speed_kmh = max(float(t_cfg["min_kmh"]), min(float(t_cfg["max_kmh"]), float(speed_kmh)))
         self.prefs["speed_kmh"] = self.speed_kmh
         save_prefs(self.prefs)
         if sync_slider:
             self._updating_speed_ui = True
             self.speed_scale.set_value(self.speed_kmh)
             self._updating_speed_ui = False
-        self.speed_label.set_text(f"{self.speed_kmh:.1f} km/h")
-        self.pace_label.set_text(format_pace(self.speed_kmh))
+        if self.transport_mode == "run":
+            self.speed_label.set_text(f"{self.speed_kmh:.1f} km/h")
+            self.pace_label.set_text(format_pace(self.speed_kmh))
+        else:
+            self.speed_label.set_text(f"{t_cfg['label']}模式 · {format_pace(self.speed_kmh)}")
+            self.pace_label.set_text(f"{self.speed_kmh:.1f} km/h")
         self._highlight_speed_chips()
         self._refresh_route_metrics()
         self.simulation.set_run_speed(self.speed_kmh)
 
     def _highlight_speed_chips(self) -> None:
         for btn, val in self.speed_chips:
-            if abs(self.speed_kmh - val) < 0.15:
+            if abs(self.speed_kmh - val) < 0.25:
+                btn.add_css_class("active-chip")
+            else:
+                btn.remove_css_class("active-chip")
+
+    def _on_goal_spin_changed(self, _spin) -> None:
+        if self._updating_goal_ui:
+            return
+        self.target_distance_m = max(0.0, self.target_dist_spin.get_value() * 1000.0)
+        self.target_duration_s = max(0.0, self.target_min_spin.get_value() * 60.0)
+        self.prefs["target_distance_m"] = self.target_distance_m
+        self.prefs["target_duration_s"] = self.target_duration_s
+        save_prefs(self.prefs)
+        self.simulation.set_run_targets(self.target_distance_m, self.target_duration_s)
+        self._highlight_goal_presets()
+
+    def _set_goal_preset(self, _btn, km: float, mins: float) -> None:
+        self._updating_goal_ui = True
+        self.target_dist_spin.set_value(km)
+        self.target_min_spin.set_value(mins)
+        self._updating_goal_ui = False
+        self._on_goal_spin_changed(None)
+
+    def _highlight_goal_presets(self) -> None:
+        cur_km = self.target_distance_m / 1000.0
+        cur_min = round(self.target_duration_s / 60.0)
+        for btn, km, mins in self.goal_preset_btns:
+            if abs(cur_km - km) < 0.05 and cur_min == int(mins):
                 btn.add_css_class("active-chip")
             else:
                 btn.remove_css_class("active-chip")
@@ -2128,11 +2355,29 @@ class Window(Adw.ApplicationWindow):
         save_prefs(self.prefs)
         self.simulation.set_run_loop_mode(mode)
 
+    def _on_auto_restore_toggled(self, switch: Gtk.Switch, _pspec) -> None:
+        self.auto_restore_on_target = switch.get_active()
+        self.prefs["auto_restore_on_target"] = self.auto_restore_on_target
+        save_prefs(self.prefs)
+        self.simulation.set_auto_restore_on_target(self.auto_restore_on_target)
+
     def _on_natural_toggled(self, switch: Gtk.Switch, _pspec) -> None:
         self.natural_variation = switch.get_active()
         self.prefs["natural_variation"] = self.natural_variation
         save_prefs(self.prefs)
         self.simulation.set_natural_variation(self.natural_variation)
+
+    def _on_lap_offset_toggled(self, switch: Gtk.Switch, _pspec) -> None:
+        self.lap_lane_offset = switch.get_active()
+        self.prefs["lap_lane_offset"] = self.lap_lane_offset
+        save_prefs(self.prefs)
+        self.simulation.set_lap_lane_offset(self.lap_lane_offset)
+
+    def _on_occ_pause_toggled(self, switch: Gtk.Switch, _pspec) -> None:
+        self.occasional_pause = switch.get_active()
+        self.prefs["occasional_pause"] = self.occasional_pause
+        save_prefs(self.prefs)
+        self.simulation.set_occasional_pause(self.occasional_pause)
 
     def _on_follow_toggled(self, switch: Gtk.Switch, _pspec) -> None:
         self.follow_runner = switch.get_active()
@@ -2153,20 +2398,38 @@ class Window(Adw.ApplicationWindow):
             return
         self.busy = True
         self._update_controls()
-        self._message("正在启动模拟跑步…")
+        verb = self._transport_verb()
+        self._message(f"正在启动模拟{verb}…")
         track = self.route_track
         speed = self.speed_kmh
         loop_mode = self.loop_mode
         natural = self.natural_variation
+        transport_mode = self.transport_mode
+        target_dist = self.target_distance_m
+        target_dur = self.target_duration_s
+        auto_restore = self.auto_restore_on_target
+        lap_offset = self.lap_lane_offset
+        occ_pause = self.occasional_pause
         spawn_worker(
-            lambda: self.simulation.start_run(track, speed, loop_mode, natural),
+            lambda: self.simulation.start_run(
+                track=track,
+                speed_kmh=speed,
+                loop_mode=loop_mode,
+                natural_variation=natural,
+                transport_mode=transport_mode,
+                target_distance_m=target_dist,
+                target_duration_s=target_dur,
+                auto_restore_on_target=auto_restore,
+                lap_lane_offset=lap_offset,
+                occasional_pause=occ_pause,
+            ),
             self._run_started,
         )
 
     def _run_started(self, snap: RunSnapshot | None, error) -> bool:
         self.busy = False
         if error:
-            self._message(f"无法启动模拟跑步：{error}", warn=True)
+            self._message(f"无法启动模拟{self._transport_verb()}：{error}", warn=True)
         else:
             self.needs_restore = True
             self.map.set_pin_pulsing(False)
@@ -2179,6 +2442,21 @@ class Window(Adw.ApplicationWindow):
         self._update_context_hint()
         if self.close_requested:
             self._on_close()
+        return GLib.SOURCE_REMOVE
+
+    def _on_auto_finish(self, reason: str, cleared: bool) -> bool:
+        if self.closing:
+            return GLib.SOURCE_REMOVE
+        if cleared:
+            self.needs_restore = False
+        self.map.set_pin_pulsing(False)
+        self.map.set_runner_state(False)
+        self.map.set_route_editable(True)
+        msg = f"{reason}，已自动停止并恢复真实定位" if cleared else f"{reason}，已自动停止模拟"
+        self._message(msg, warn=False)
+        self._update_controls()
+        self._refresh_device_labels()
+        self._update_context_hint()
         return GLib.SOURCE_REMOVE
 
     def _toggle_pause_run(self, _btn) -> None:
@@ -2198,11 +2476,10 @@ class Window(Adw.ApplicationWindow):
     def _apply_run_snapshot(self, snap: RunSnapshot) -> None:
         completed, remaining = self.route_track.split_at(snap.lap_distance_m)
         if snap.reverse:
-            # In reverse leg, swap visual highlight direction neatly
             completed, remaining = remaining, completed
         self.map.set_runner_state(
             active=True,
-            paused=(snap.state != "running"),
+            paused=(snap.state != "running" or snap.micro_pause),
             lat=snap.lat,
             lon=snap.lon,
             bearing=snap.bearing_deg,
@@ -2213,23 +2490,32 @@ class Window(Adw.ApplicationWindow):
             inset = 0.0 if self.dock_collapsed else 410.0
             self.map.center_on(snap.lat, snap.lon, animate=True, left_inset=inset)
 
-        # Update Telemetry Card & Floating HUD
+        verb = self._transport_verb(snap.transport_mode)
         state_title = {
-            "running": "● 模拟跑步中",
-            "paused": "⏸ 已暂停跑步",
-            "finished": "✓ 已到达终点",
-        }.get(snap.state, "实时跑步遥测")
+            "running": "⏸ 模拟等灯/停顿" if snap.micro_pause else f"● 模拟{verb}中",
+            "paused": f"⏸ 已暂停{verb}",
+            "finished": f"✓ {snap.finish_reason}" if snap.finish_reason else "✓ 已到达终点",
+        }.get(snap.state, f"实时{verb}遥测")
         self.run_state_badge.set_text(state_title)
-        self.run_lap_lbl.set_text(f"第 {snap.lap} 圈")
-        self.run_progress_bar.set_fraction(snap.progress)
+        has_goal = snap.target_distance_m > 0.0 or snap.target_duration_s > 0.0
+        progress = snap.target_progress if has_goal else snap.progress
+        self.run_lap_lbl.set_text(
+            f"目标 {int(round(progress * 100))}% · 第 {snap.lap} 圈" if has_goal else f"第 {snap.lap} 圈"
+        )
+        self.run_progress_bar.set_fraction(max(0.0, min(1.0, progress)))
         self.tele_dist_lbl.set_text(format_distance(snap.covered_distance_m))
         self.tele_time_lbl.set_text(format_duration(snap.elapsed_s))
         self.tele_pace_lbl.set_text(snap.pace_text)
         self.tele_eta_lbl.set_text(format_duration(snap.eta_s))
 
         self.hud_status_lbl.set_text(f"{state_title} · 第 {snap.lap} 圈")
+        target_suffix = (
+            f" / 目标 {format_distance(snap.target_distance_m)}"
+            if snap.target_distance_m > 0.0
+            else f" / {format_distance(snap.total_distance_m)}"
+        )
         self.hud_metrics_lbl.set_text(
-            f"{format_distance(snap.covered_distance_m)} / {format_distance(snap.total_distance_m)}"
+            f"{format_distance(snap.covered_distance_m)}{target_suffix}"
             f" · {snap.pace_text} · {format_duration(snap.elapsed_s)}"
         )
 
@@ -2239,11 +2525,11 @@ class Window(Adw.ApplicationWindow):
         self.hud_pause_btn.set_visible(not is_finished)
         if is_paused:
             set_icon(self.run_pause_icon, "play", 15, "#ffffff")
-            self.run_pause_label.set_text("继续跑步")
+            self.run_pause_label.set_text(f"继续{verb}")
             set_icon(self.hud_pause_icon, "play", 14, self._icon_color("primary"))
         else:
             set_icon(self.run_pause_icon, "pause", 15, "#ffffff")
-            self.run_pause_label.set_text("暂停跑步")
+            self.run_pause_label.set_text(f"暂停{verb}")
             set_icon(self.hud_pause_icon, "pause", 14, self._icon_color("primary"))
 
     # ---------- Stop / Restore / Device Polling ----------
@@ -2441,7 +2727,8 @@ class Window(Adw.ApplicationWindow):
             plat = str(dev.get("platform") or "ios")
             ser = str(dev.get("serial") or "")
             tag = "Android" if plat == "android" else "iOS"
-            btn = Gtk.Button(label=f"{tag} · {dev.get('name') or tag}")
+            conn = " Wi-Fi" if dev.get("connection_type") == "wifi" else ""
+            btn = Gtk.Button(label=f"{tag}{conn} · {dev.get('name') or tag}")
             btn.add_css_class("chip-btn")
             if ser == active_serial:
                 btn.add_css_class("active-chip")
@@ -2463,19 +2750,24 @@ class Window(Adw.ApplicationWindow):
         mode = self.simulation.mode
         info = self.device_info
         plat = str(info.get("active_platform") or "none")
+        active_dev = info.get("active_device") or {}
+        is_wifi = active_dev.get("connection_type") == "wifi"
         status_code = str(info.get("status_code") or "disconnected")
-        hint = str(info.get("hint") or "支持 iPhone 与 Android USB 连接")
+        hint = str(info.get("hint") or "支持 iPhone 与 Android USB / 无线连接")
 
-        self.platform_badge.set_text("iOS" if plat == "ios" else ("Android" if plat == "android" else "双端"))
+        p_text = "iOS" if plat == "ios" else ("Android" if plat == "android" else "双端")
+        self.platform_badge.set_text(f"{p_text} Wi-Fi" if is_wifi else p_text)
 
         if self.connected:
             plat_tag = "Android" if plat == "android" else "iOS"
-            title = f"已连接 · {self.device_name or plat_tag}"
+            conn_tag = " [Wi-Fi]" if is_wifi else ""
+            title = f"已连接{conn_tag} · {self.device_name or plat_tag}"
         else:
             title = fallback or "未检测到手机"
         self.device_title.set_text(title)
 
         is_and_sim = (self.simulation.active_platform if mode != "idle" else plat) == "android"
+        verb = self._transport_verb()
         if phase == "connecting":
             self.status_dot.add_css_class("retrying")
             self.device_sub.set_text("正在建立 Android 模拟定位通道…" if is_and_sim else "正在建立 iOS 开发者定位隧道…")
@@ -2485,7 +2777,7 @@ class Window(Adw.ApplicationWindow):
         elif phase == "sending":
             if mode == "running":
                 self.status_dot.add_css_class("running")
-                self.device_sub.set_text("模拟跑步同步中 · 实时每秒更新")
+                self.device_sub.set_text(f"模拟{verb}同步中 · 实时每秒更新")
             else:
                 self.status_dot.add_css_class("connected")
                 self.device_sub.set_text("模拟定位维持中 · 自动保活")
@@ -2494,7 +2786,7 @@ class Window(Adw.ApplicationWindow):
             self.device_sub.set_text(hint)
         elif self.connected:
             self.status_dot.add_css_class("connected")
-            self.device_sub.set_text(hint)
+            self.device_sub.set_text("Wi-Fi 无线就绪 · 点击开始即可模拟" if is_wifi else hint)
         else:
             self.device_sub.set_text(hint)
 
@@ -2736,6 +3028,283 @@ class Window(Adw.ApplicationWindow):
         win.set_visible(False)
         return True
 
+    # ---------- Wireless Connection Dialog ----------
+
+    def _wifi_message(self, text: str, warn: bool = False) -> None:
+        if self._wifi_feedback is None:
+            return
+        self._wifi_feedback.set_text(text)
+        self._wifi_feedback.set_visible(bool(text))
+        if warn:
+            self._wifi_feedback.add_css_class("feedback-warn")
+        else:
+            self._wifi_feedback.remove_css_class("feedback-warn")
+
+    def _run_wifi_action(self, fn, working_msg: str) -> None:
+        self._wifi_message(working_msg)
+
+        def done(res, err) -> bool:
+            if self.closing:
+                return GLib.SOURCE_REMOVE
+            if err:
+                self._wifi_message(str(err), warn=True)
+            elif isinstance(res, dict):
+                if res.get("address") and self._wifi_addr_entry is not None:
+                    self._wifi_addr_entry.set_text(str(res["address"]))
+                self._wifi_message(str(res.get("message") or ("操作完成" if res.get("ok") else "操作失败")), warn=not res.get("ok"))
+            self._refresh_device()
+            return GLib.SOURCE_REMOVE
+
+        spawn_worker(fn, done)
+
+    def _open_wifi_dialog(self) -> None:
+        if self._wifi_window is None:
+            win = Gtk.Window(title="局域网无线连接", transient_for=self, modal=True)
+            win.add_css_class("xingtu-root")
+            win.set_default_size(520, 460)
+            win.connect("close-request", self._on_guide_close)
+
+            root = vbox(12)
+            root.set_margin_start(18)
+            root.set_margin_end(18)
+            root.set_margin_top(16)
+            root.set_margin_bottom(16)
+
+            header = vbox(2)
+            header.append(make_label("局域网无线连接", "brand-title"))
+            header.append(make_label("手机与电脑处于同一 Wi-Fi 下即可免数据线控制", "muted-note"))
+            root.append(header)
+
+            fb = make_label("", "feedback-banner", wrap=True)
+            fb.set_visible(False)
+            root.append(fb)
+            self._wifi_feedback = fb
+
+            # Android Wireless Card
+            and_card = vbox(8)
+            and_card.add_css_class("card")
+            and_card.append(make_label("Android 安卓无线 ADB", "section-title"))
+            and_card.append(make_label("方式一：先用数据线连接安卓手机并授权调试，点下方一键切换为无线连接，成功后即可拔线：", "muted-note", wrap=True))
+            and_btns = hbox(8)
+            en_and_btn = Gtk.Button(label="USB 一键切为无线连接")
+            en_and_btn.add_css_class("cta-primary")
+
+            def _do_and_enable(_b):
+                usb_and = next((d for d in (self.device_info.get("devices") or []) if d.get("platform") == "android" and d.get("connection_type") != "wifi"), None)
+                ser = str(usb_and.get("serial") or "") if usb_and else ""
+                self._run_wifi_action(lambda: enable_android_wifi(ser), "正在将 USB 安卓切换为局域网无线 ADB…")
+
+            en_and_btn.connect("clicked", _do_and_enable)
+            disc_btn = Gtk.Button(label="断开无线连接")
+            disc_btn.add_css_class("chip-btn")
+            disc_btn.connect("clicked", lambda _: self._run_wifi_action(
+                lambda: disconnect_android_wifi(self._wifi_addr_entry.get_text().strip() if self._wifi_addr_entry else ""),
+                "正在断开安卓无线连接…",
+            ))
+            and_btns.append(en_and_btn)
+            and_btns.append(disc_btn)
+            and_card.append(and_btns)
+
+            and_card.append(make_label("方式二：输入手机「开发者选项 → 无线调试」中的 IP:端口（首次免线配对填 6 位配对码）：", "muted-note", wrap=True))
+            form_row = hbox(6)
+            addr_entry = Gtk.Entry()
+            addr_entry.add_css_class("wifi-entry")
+            addr_entry.set_hexpand(True)
+            addr_entry.set_placeholder_text("IP:端口，如 192.168.1.88:5555")
+            pair_entry = Gtk.Entry()
+            pair_entry.add_css_class("wifi-entry")
+            pair_entry.set_width_chars(10)
+            pair_entry.set_placeholder_text("配对码(可选)")
+            conn_btn = Gtk.Button(label="连接 / 配对")
+            conn_btn.add_css_class("chip-btn")
+
+            def _do_and_connect(_b):
+                addr = addr_entry.get_text().strip()
+                code = pair_entry.get_text().strip()
+                if not addr:
+                    self._wifi_message("请先输入手机的 IP:端口（如 192.168.1.88:5555）", warn=True)
+                    return
+                if code:
+                    pair_entry.set_text("")
+                self._run_wifi_action(
+                    lambda: connect_android_wifi(addr, code),
+                    f"正在与 {addr} 无线配对…" if code else f"正在无线连接 {addr}…",
+                )
+
+            conn_btn.connect("clicked", _do_and_connect)
+            form_row.append(addr_entry)
+            form_row.append(pair_entry)
+            form_row.append(conn_btn)
+            and_card.append(form_row)
+            self._wifi_addr_entry = addr_entry
+            self._wifi_pair_entry = pair_entry
+            root.append(and_card)
+
+            # iPhone Wireless Card
+            ios_card = vbox(8)
+            ios_card.add_css_class("card")
+            ios_card.append(make_label("iPhone (iOS) 局域网无线连接", "section-title"))
+            ios_card.append(make_label("先通过数据线连接并信任 iPhone，点下方按钮开启系统 Wi-Fi 同步。之后保持同一 Wi-Fi，拔线等待 3–8 秒即可自动无线发现。", "muted-note", wrap=True))
+            ios_btn = Gtk.Button(label="一键开启 iPhone 无线连接")
+            ios_btn.add_css_class("cta-primary")
+            ios_btn.set_halign(Gtk.Align.START)
+
+            def _do_ios_wifi(_b):
+                ios_dev = next((d for d in (self.device_info.get("devices") or []) if d.get("platform") == "ios"), None)
+                ser = str(ios_dev.get("serial") or "") if ios_dev else ""
+                self._run_wifi_action(lambda: enable_ios_wifi(ser), "正在为 iPhone 开启局域网 Wi-Fi 连接…")
+
+            ios_btn.connect("clicked", _do_ios_wifi)
+            ios_card.append(ios_btn)
+            root.append(ios_card)
+
+            bottom = hbox(8)
+            ref_btn = Gtk.Button(label="刷新设备列表")
+            ref_btn.add_css_class("chip-btn")
+            ref_btn.connect("clicked", lambda _: self._refresh_device())
+            bottom.append(ref_btn)
+            sp = Gtk.Box()
+            sp.set_hexpand(True)
+            bottom.append(sp)
+            close_btn = Gtk.Button(label="关闭")
+            close_btn.add_css_class("cta-tonal")
+            close_btn.connect("clicked", lambda _: win.set_visible(False))
+            bottom.append(close_btn)
+            root.append(bottom)
+
+            win.set_child(root)
+            self._wifi_window = win
+
+        self._wifi_message("")
+        self._wifi_window.present()
+
+    # ---------- In-App Update Checker Dialog ----------
+
+    def _bg_check_updates(self) -> bool:
+        if not self.closing:
+            spawn_worker(check_for_updates, self._on_update_checked)
+        return GLib.SOURCE_REMOVE
+
+    def _on_update_checked(self, info, err) -> bool:
+        if self.closing:
+            return GLib.SOURCE_REMOVE
+        if err or not isinstance(info, dict):
+            info = {"ok": False, "has_update": False, "current_version": APP_VERSION, "message": f"检查更新失败：{err}"}
+        self.update_info = info
+        self._render_update_info()
+        return GLib.SOURCE_REMOVE
+
+    def _render_update_info(self) -> None:
+        info = self.update_info
+        if not isinstance(info, dict):
+            return
+        has_upd = bool(info.get("has_update"))
+        if has_upd:
+            self.update_btn.add_css_class("has-update")
+            self.update_btn_lbl.set_text("有更新")
+        else:
+            self.update_btn.remove_css_class("has-update")
+            self.update_btn_lbl.set_text("更新")
+
+        if self._update_sub_lbl is not None:
+            latest = info.get("latest_version") or ""
+            cur = info.get("current_version") or APP_VERSION
+            self._update_sub_lbl.set_text(f"当前版本：v{cur} · 最新发布：{latest}" if latest else f"当前版本：v{cur}")
+        if self._update_status_lbl is not None:
+            self._update_status_lbl.set_text(str(info.get("message") or "检查完成"))
+            if not info.get("ok"):
+                self._update_status_lbl.add_css_class("feedback-warn")
+            else:
+                self._update_status_lbl.remove_css_class("feedback-warn")
+        if self._update_notes_lbl is not None and self._update_notes_scroll is not None:
+            notes = str(info.get("notes") or "").strip()
+            self._update_notes_lbl.set_text(notes)
+            self._update_notes_scroll.set_visible(bool(notes))
+        if self._update_dl_btn is not None:
+            url = str(info.get("download_url") or info.get("release_url") or "")
+            self._update_dl_btn.set_visible(bool(url) and (has_upd or not info.get("ok")))
+        if self._update_recheck_btn is not None:
+            self._update_recheck_btn.set_sensitive(True)
+
+    def _check_updates_now(self) -> None:
+        if self._update_status_lbl is not None:
+            self._update_status_lbl.set_text("正在连接 GitHub Releases 检查更新…")
+            self._update_status_lbl.remove_css_class("feedback-warn")
+        if self._update_recheck_btn is not None:
+            self._update_recheck_btn.set_sensitive(False)
+        spawn_worker(check_for_updates, self._on_update_checked)
+
+    def _open_update_dialog(self) -> None:
+        if self._update_window is None:
+            win = Gtk.Window(title="检查软件更新", transient_for=self, modal=True)
+            win.add_css_class("xingtu-root")
+            win.set_default_size(480, 360)
+            win.connect("close-request", self._on_guide_close)
+
+            root = vbox(12)
+            root.set_margin_start(18)
+            root.set_margin_end(18)
+            root.set_margin_top(16)
+            root.set_margin_bottom(16)
+
+            header = vbox(2)
+            header.append(make_label("检查软件更新", "brand-title"))
+            self._update_sub_lbl = make_label(f"当前版本：v{APP_VERSION}", "muted-note")
+            header.append(self._update_sub_lbl)
+            root.append(header)
+
+            self._update_status_lbl = make_label("正在查询 GitHub Releases 最新版本…", "feedback-banner", wrap=True)
+            root.append(self._update_status_lbl)
+
+            notes_scroll = Gtk.ScrolledWindow()
+            notes_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            notes_scroll.set_vexpand(True)
+            notes_scroll.set_visible(False)
+            self._update_notes_lbl = make_label("", "update-notes", wrap=True)
+            self._update_notes_lbl.set_selectable(True)
+            notes_scroll.set_child(self._update_notes_lbl)
+            self._update_notes_scroll = notes_scroll
+            root.append(notes_scroll)
+
+            bottom = hbox(8)
+            recheck_btn = Gtk.Button(label="重新检查")
+            recheck_btn.add_css_class("chip-btn")
+            recheck_btn.connect("clicked", lambda _: self._check_updates_now())
+            self._update_recheck_btn = recheck_btn
+            bottom.append(recheck_btn)
+
+            sp = Gtk.Box()
+            sp.set_hexpand(True)
+            bottom.append(sp)
+
+            dl_btn = Gtk.Button(label="前往下载最新版本")
+            dl_btn.add_css_class("cta-primary")
+            dl_btn.set_visible(False)
+
+            def _open_dl(_b):
+                url = str((self.update_info or {}).get("download_url") or (self.update_info or {}).get("release_url") or "")
+                if url:
+                    webbrowser.open(url)
+
+            dl_btn.connect("clicked", _open_dl)
+            self._update_dl_btn = dl_btn
+            bottom.append(dl_btn)
+
+            close_btn = Gtk.Button(label="关闭")
+            close_btn.add_css_class("cta-tonal")
+            close_btn.connect("clicked", lambda _: win.set_visible(False))
+            bottom.append(close_btn)
+            root.append(bottom)
+
+            win.set_child(root)
+            self._update_window = win
+
+        if self.update_info is not None:
+            self._render_update_info()
+        else:
+            self._check_updates_now()
+        self._update_window.present()
+
     def _update_controls(self) -> None:
         enabled = not self.busy and not self.closing
         running_mode = self.simulation.mode == "running"
@@ -2762,6 +3331,8 @@ class Window(Adw.ApplicationWindow):
         self.export_gpx_btn.set_sensitive(bool(self.route_track.valid_for_run))
         self.snap_switch.set_sensitive(editable)
         for b in self.gen_buttons:
+            b.set_sensitive(editable)
+        for b in self.transport_buttons.values():
             b.set_sensitive(editable)
 
     def _on_close(self, *_args) -> bool:

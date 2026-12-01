@@ -18,6 +18,9 @@ from typing import Any, Callable
 
 from android_worker import (
     clear_cmd_location_once,
+    connect_android_wifi,
+    disconnect_android_wifi,
+    enable_android_wifi,
     open_android_dev_options,
     probe_android_devices,
     setup_android_device,
@@ -105,6 +108,8 @@ def _run_ios_helper(flag: str, serial: str | None = None, timeout: float = 30.0)
             return asyncio.run(_iw.pair_ios_device(serial))
         if flag == "--reveal-dev-mode":
             return asyncio.run(_iw.reveal_ios_developer_mode(serial))
+        if flag == "--enable-wifi":
+            return asyncio.run(_iw.enable_ios_wifi(serial))
     except ImportError:
         pass
     except Exception as exc:
@@ -159,53 +164,66 @@ def probe_ios_device() -> dict[str, Any]:
         "hint": "请用数据线连接 iPhone 并解锁屏幕",
     }
 
-    # On Linux with idevice_id, check quickly first to avoid spawning worker python when no iPhone is plugged in
+    # On Linux with idevice_id, check USB (-l) and Wi-Fi (-n) quickly before spawning worker python
     idevice_id = shutil.which("idevice_id")
     if idevice_id and not getattr(sys, "frozen", False):
         try:
-            result = subprocess.run(
+            res_usb = subprocess.run(
                 [idevice_id, "-l"],
                 capture_output=True,
                 text=True,
                 timeout=3,
                 **_subprocess_kwargs(),
             )
-            udids = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+            udids = [line.strip() for line in res_usb.stdout.splitlines() if line.strip()]
+            is_wifi_only = False
+            if not udids:
+                res_net = subprocess.run(
+                    [idevice_id, "-n"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    **_subprocess_kwargs(),
+                )
+                udids = [line.strip() for line in res_net.stdout.splitlines() if line.strip()]
+                is_wifi_only = bool(udids)
             if not udids:
                 return empty
-            # An iPhone IS attached — get rich Developer Mode status via ios_worker if available
+            # An iPhone IS attached (USB or Wi-Fi) — get rich Developer Mode status via ios_worker if available
             rich = _run_ios_helper("--probe-once", timeout=7.0)
             if isinstance(rich, dict) and rich.get("connected"):
                 return rich
-            # Fallback to ideviceinfo
             udid = udids[0]
             name = "iPhone"
             ios_ver = ""
             ideviceinfo = shutil.which("ideviceinfo")
             if ideviceinfo:
                 try:
+                    info_args = [ideviceinfo, "-u", udid] + (["-n"] if is_wifi_only else [])
                     n = subprocess.run(
-                        [ideviceinfo, "-u", udid, "-k", "DeviceName"],
+                        info_args + ["-k", "DeviceName"],
                         capture_output=True, text=True, timeout=3, **_subprocess_kwargs(),
                     )
                     if n.stdout.strip():
                         name = n.stdout.strip()
                     v = subprocess.run(
-                        [ideviceinfo, "-u", udid, "-k", "ProductVersion"],
+                        info_args + ["-k", "ProductVersion"],
                         capture_output=True, text=True, timeout=3, **_subprocess_kwargs(),
                     )
                     ios_ver = v.stdout.strip()
                 except (OSError, subprocess.TimeoutExpired):
                     pass
+            conn_lbl = "Wi-Fi 无线就绪" if is_wifi_only else "USB 就绪"
             return {
                 **empty,
                 "connected": True,
+                "connection_type": "wifi" if is_wifi_only else "usb",
                 "serial": udid,
                 "name": name,
                 "ios_version": ios_ver,
                 "paired": True,
                 "status_code": "ready",
-                "hint": f"{'iOS ' + ios_ver + ' · ' if ios_ver else ''}USB 就绪 · 点击开始即可模拟",
+                "hint": f"{'iOS ' + ios_ver + ' · ' if ios_ver else ''}{conn_lbl} · 点击开始即可模拟",
             }
         except (OSError, subprocess.TimeoutExpired):
             return empty
@@ -298,6 +316,10 @@ def reveal_ios_developer_mode(serial: str | None = None) -> dict[str, Any]:
     return _run_ios_helper("--reveal-dev-mode", serial=serial, timeout=28.0)
 
 
+def enable_ios_wifi(serial: str | None = None) -> dict[str, Any]:
+    return _run_ios_helper("--enable-wifi", serial=serial, timeout=28.0)
+
+
 def probe_device_detail() -> tuple[bool, str, bool]:
     """Legacy tuple wrapper returning (connected, device_name, driver_missing)."""
     info = probe_devices()
@@ -322,19 +344,23 @@ class LocationSimulation:
         self,
         on_state_change: Callable[[], None] | None = None,
         on_run_tick: Callable[[RunSnapshot], None] | None = None,
+        on_auto_finish: Callable[[RunSnapshot, bool], None] | None = None,
     ):
         self.phase = "idle"  # "idle" | "connecting" | "sending" | "retrying"
         self.mode = "idle"   # "idle" | "static" | "running"
         self.last_detail = ""
         self.last_error_code = ""
+        self.last_finish_notice = ""
         self.active_platform = "ios"  # "ios" | "android"
         self.target_platform = "auto"  # "auto" | "ios" | "android"
         self.target_serial = ""
         self._active_serial = ""
         self._worker_platform = ""
+        self._auto_restore_on_target = True
 
         self.on_state_change = on_state_change
         self.on_run_tick = on_run_tick
+        self.on_auto_finish = on_auto_finish
 
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
@@ -548,10 +574,16 @@ class LocationSimulation:
         speed_kmh: float = 10.0,
         loop_mode: str = "loop",
         natural_variation: bool = True,
+        transport_mode: str = "run",
+        target_distance_m: float = 0.0,
+        target_duration_s: float = 0.0,
+        auto_restore_on_target: bool = True,
+        lap_lane_offset: bool = True,
+        occasional_pause: bool = False,
     ) -> RunSnapshot:
-        """Start live simulated running along track."""
+        """Start live simulated movement along track."""
         if not track.valid_for_run:
-            raise ValueError("请先绘制或生成至少包含 2 个有效点的跑步路线")
+            raise ValueError("请先绘制或生成至少包含 2 个有效点的路线")
         self._stop_runner_thread()
 
         platform, serial = self._resolve_active_target()
@@ -563,12 +595,19 @@ class LocationSimulation:
         )
         self.active_platform = platform
         self._active_serial = serial
+        self._auto_restore_on_target = bool(auto_restore_on_target)
+        self.last_finish_notice = ""
 
         runner = RunnerPhysics(
             track=track,
             speed_kmh=speed_kmh,
             loop_mode=loop_mode,
             natural_variation=natural_variation,
+            transport_mode=transport_mode,
+            target_distance_m=target_distance_m,
+            target_duration_s=target_duration_s,
+            lap_lane_offset=lap_lane_offset,
+            occasional_pause=occasional_pause,
         )
         self._runner = runner
         self._run_cancel.clear()
@@ -630,6 +669,21 @@ class LocationSimulation:
             if self.on_run_tick is not None:
                 self.on_run_tick(snap)
 
+            if snap.state == "finished":
+                has_goal = (snap.target_distance_m > 0) or (snap.target_duration_s > 0)
+                if self._auto_restore_on_target and (has_goal or runner.loop_mode == "once"):
+                    time.sleep(0.8)
+                    cleared = self.restore()
+                    reason = snap.finish_reason or "已完成模拟路线"
+                    self.last_finish_notice = (
+                        f"{reason}，已自动停止并恢复真实定位"
+                        if cleared
+                        else f"{reason}，已自动停止模拟"
+                    )
+                    if self.on_auto_finish is not None:
+                        self.on_auto_finish(snap, cleared)
+                    return
+
     def pause_run(self) -> RunSnapshot | None:
         if self._runner is None:
             return None
@@ -659,6 +713,21 @@ class LocationSimulation:
     def set_natural_variation(self, enabled: bool) -> None:
         if self._runner is not None:
             self._runner.set_natural_variation(enabled)
+
+    def set_lap_lane_offset(self, enabled: bool) -> None:
+        if self._runner is not None:
+            self._runner.set_lap_lane_offset(enabled)
+
+    def set_occasional_pause(self, enabled: bool) -> None:
+        if self._runner is not None:
+            self._runner.set_occasional_pause(enabled)
+
+    def set_run_targets(self, target_distance_m: float | None = None, target_duration_s: float | None = None) -> None:
+        if self._runner is not None:
+            self._runner.set_targets(target_distance_m, target_duration_s)
+
+    def set_auto_restore_on_target(self, enabled: bool) -> None:
+        self._auto_restore_on_target = bool(enabled)
 
     def restore(self) -> bool:
         """Stop simulation and restore the device's real GPS location."""
@@ -724,7 +793,11 @@ __all__ = [
     "TOOL",
     "WORKER_SCRIPT",
     "LocationSimulation",
+    "connect_android_wifi",
     "device_connected",
+    "disconnect_android_wifi",
+    "enable_android_wifi",
+    "enable_ios_wifi",
     "open_android_dev_options",
     "pair_ios_device",
     "probe_device",
