@@ -6,8 +6,10 @@ on:
     paths:
       - "app.py"
       - "ios_worker.py"
+      - "android_worker.py"
       - "routing.py"
       - "icon.svg"
+      - "android-helper/**"
       - "windows/**"
       - ".github/workflows/build-windows.yml"
     tags:
@@ -29,36 +31,95 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install dependencies
+      - name: Build Android helper APK
+        shell: pwsh
+        run: |
+          python android-helper/build_apk.py windows/assets/xingtu-android-helper.apk
+          Get-Item windows/assets/xingtu-android-helper.apk | Select-Object Name, Length
+
+      - name: Download Android platform-tools (ADB for Windows)
+        shell: pwsh
+        run: |
+          $zipPath = "platform-tools-windows.zip"
+          Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath "pt_extract" -Force
+          New-Item -ItemType Directory -Force -Path "windows/platform-tools" | Out-Null
+          foreach ($f in @("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "libwinpthread-1.dll")) {
+            $src = Join-Path "pt_extract\platform-tools" $f
+            if (Test-Path $src) {
+              Copy-Item $src "windows/platform-tools/$f" -Force
+            }
+          }
+          Remove-Item -Recurse -Force $zipPath, "pt_extract"
+          Get-ChildItem "windows/platform-tools" | Select-Object Name, Length
+          & "windows\platform-tools\adb.exe" version
+
+      - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r windows/requirements.txt pyinstaller
 
       - name: Verify backend & worker imports
         run: |
-          python -c "import routing, app, ios_worker; from windows import win_backend; print('Imports OK')"
+          python -c "import routing, app, ios_worker, android_worker; from windows import win_backend; print('Imports OK')"
           python ios_worker.py --probe-once
+          python android_worker.py --probe-once
 
       - name: Build Windows executable with PyInstaller
+        shell: pwsh
         run: |
           pyinstaller --noconfirm --clean windows/星图定位.spec
+          Copy-Item "windows\星图定位.exe.config" "dist\星图定位\星图定位.exe.config" -Force
+          Copy-Item "windows\使用说明.txt" "dist\星图定位\使用说明.txt" -Force
 
-      - name: Smoke test frozen executable
+      - name: Smoke test frozen executable (including Mark-of-the-Web & WebView/CLR checks)
         shell: pwsh
         run: |
           $exe = "dist\星图定位\星图定位.exe"
-          $p = Start-Process -FilePath $exe -ArgumentList "--ios-worker","--probe-once" -RedirectStandardOutput "smoke_probe.json" -RedirectStandardError "smoke_probe.err" -PassThru
-          $exited = $p.WaitForExit(25000)
-          if (-not $exited) {
-            $p | Stop-Process -Force
+
+          # 1. Self-test: imports + pythonnet/clr + webview.platforms.winforms + bundled adb + helper apk
+          $st = Start-Process -FilePath $exe -ArgumentList "--self-test" -RedirectStandardOutput "smoke_selftest.json" -RedirectStandardError "smoke_selftest.err" -PassThru
+          $exited = $st.WaitForExit(30000)
+          if (-not $exited) { $st | Stop-Process -Force; throw "Self-test timed out" }
+          Write-Host "=== smoke_selftest.json ==="
+          if (Test-Path "smoke_selftest.json") { Get-Content "smoke_selftest.json" }
+          if (Test-Path "smoke_selftest.err") { Get-Content "smoke_selftest.err" }
+          if ($st.ExitCode -ne 0) { throw "Self-test failed with exit code $($st.ExitCode)" }
+          $json = Get-Content "smoke_selftest.json" -Raw | ConvertFrom-Json
+          if (-not $json.ok) { throw "Self-test reported ok=false" }
+          if (-not $json.adb_found) { throw "Bundled adb.exe not found in frozen app" }
+          if (-not $json.helper_apk_found) { throw "Bundled xingtu-android-helper.apk not found in frozen app" }
+          if (-not $json.webview_winforms_ok) { throw "pywebview/pythonnet winforms check failed" }
+
+          # 2. Simulate downloading zip from Internet (Mark of the Web Zone.Identifier on all exes & dlls!)
+          $motwDir = "motw_test_dir"
+          if (Test-Path $motwDir) { Remove-Item -Recurse -Force $motwDir }
+          Copy-Item -Recurse "dist\星图定位" $motwDir
+          Get-ChildItem -Path $motwDir -Recurse -File | Where-Object { $_.Extension -in ".exe",".dll",".pyd",".config" } | ForEach-Object {
+            Set-Content -Path $_.FullName -Stream "Zone.Identifier" -Value "[ZoneTransfer]`r`nZoneId=3"
           }
-          Write-Host "=== smoke_probe.json ==="
-          if (Test-Path "smoke_probe.json") { Get-Content "smoke_probe.json" }
-          Write-Host "=== smoke_probe.err ==="
-          if (Test-Path "smoke_probe.err") { Get-Content "smoke_probe.err" }
-          if (-not $exited) { throw "Probe smoke test timed out" }
+          $motwExe = Join-Path $motwDir "星图定位.exe"
+          $mt = Start-Process -FilePath $motwExe -ArgumentList "--self-test" -RedirectStandardOutput "smoke_motw.json" -RedirectStandardError "smoke_motw.err" -PassThru
+          $exited = $mt.WaitForExit(30000)
+          if (-not $exited) { $mt | Stop-Process -Force; throw "MOTW self-test timed out" }
+          Write-Host "=== smoke_motw.json (Zone.Identifier attached) ==="
+          if (Test-Path "smoke_motw.json") { Get-Content "smoke_motw.json" }
+          if (Test-Path "smoke_motw.err") { Get-Content "smoke_motw.err" }
+          if ($mt.ExitCode -ne 0) { throw "MOTW self-test failed with exit code $($mt.ExitCode)" }
+          Remove-Item -Recurse -Force $motwDir
+
+          # 3. Worker probes
+          $p = Start-Process -FilePath $exe -ArgumentList "--ios-worker","--probe-once" -RedirectStandardOutput "smoke_ios.json" -RedirectStandardError "smoke_ios.err" -PassThru
+          if (-not $p.WaitForExit(25000)) { $p | Stop-Process -Force; throw "iOS probe timed out" }
+          Get-Content "smoke_ios.json"
           if ($p.ExitCode -ne 0) { exit $p.ExitCode }
 
+          $pa = Start-Process -FilePath $exe -ArgumentList "--android-worker","--probe-once" -RedirectStandardOutput "smoke_and.json" -RedirectStandardError "smoke_and.err" -PassThru
+          if (-not $pa.WaitForExit(25000)) { $pa | Stop-Process -Force; throw "Android probe timed out" }
+          Get-Content "smoke_and.json"
+          if ($pa.ExitCode -ne 0) { exit $pa.ExitCode }
+
+          # 4. Frozen HTTP server smoke test
           $srv = Start-Process -FilePath $exe -ArgumentList "--server-only","--port=18945" -RedirectStandardOutput "smoke_srv.out" -RedirectStandardError "smoke_srv.err" -PassThru
           try {
             $ok = $false
@@ -67,7 +128,7 @@ jobs:
               try {
                 $resp = Invoke-WebRequest -Uri "http://127.0.0.1:18945/api/state" -TimeoutSec 3
                 if ($resp.StatusCode -eq 200) {
-                  Write-Host "Frozen server /api/state OK:" $resp.Content.Substring(0, [Math]::Min(180, $resp.Content.Length))
+                  Write-Host "Frozen server /api/state OK:" $resp.Content.Substring(0, [Math]::Min(240, $resp.Content.Length))
                   $ok = $true
                   break
                 }
@@ -80,7 +141,7 @@ jobs:
             }
           } finally {
             if (-not $srv.HasExited) { $srv | Stop-Process -Force }
-            Remove-Item -Force -ErrorAction SilentlyContinue "smoke_probe.json","smoke_probe.err","smoke_srv.out","smoke_srv.err"
+            Remove-Item -Force -ErrorAction SilentlyContinue "smoke_selftest.json","smoke_selftest.err","smoke_motw.json","smoke_motw.err","smoke_ios.json","smoke_ios.err","smoke_and.json","smoke_and.err","smoke_srv.out","smoke_srv.err"
           }
 
       - name: Package portable zip
@@ -88,11 +149,21 @@ jobs:
         run: |
           Compress-Archive -Path "dist\星图定位" -DestinationPath "XingtuLocation-Windows-x64.zip" -Force
 
-      - name: Upload Windows build artifact
+      - name: Build Windows installer with Inno Setup
+        shell: pwsh
+        run: |
+          iscc.exe /Q "windows\installer.iss"
+          Move-Item "dist\XingtuLocation-Setup-x64.exe" "XingtuLocation-Setup-x64.exe" -Force
+          Get-Item "XingtuLocation-Setup-x64.exe", "XingtuLocation-Windows-x64.zip", "windows\assets\xingtu-android-helper.apk" | Select-Object Name, Length
+
+      - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: XingtuLocation-Windows-x64
-          path: XingtuLocation-Windows-x64.zip
+          path: |
+            XingtuLocation-Setup-x64.exe
+            XingtuLocation-Windows-x64.zip
+            windows/assets/xingtu-android-helper.apk
           retention-days: 30
 
       - name: Publish to GitHub Releases
@@ -102,20 +173,34 @@ jobs:
         run: |
           $isTag = "${{ github.ref }}".StartsWith("refs/tags/v")
           $tag = if ($isTag) { "${{ github.ref_name }}" } else { "windows-latest" }
-          $title = if ($isTag) { "星图定位 $tag (Windows)" } else { "星图定位 Windows 最新版" }
-          $notes = "Windows 10/11 64位便携版：解压后运行 ``星图定位\星图定位.exe``。请确保系统已安装 Microsoft Store 版 Apple Devices 或 iTunes 以提供 iPhone USB 驱动。"
+          $title = if ($isTag) { "星图定位 $tag (Windows & Android 助手)" } else { "星图定位 Windows 最新版 (支持 iOS & Android)" }
+          $notes = @(
+            '### 推荐下载（Windows 10/11 64 位）',
+            '- **安装版（推荐新电脑）**：`XingtuLocation-Setup-x64.exe` — 双击即可安装并创建桌面快捷方式，自动避开压缩包未解压及系统拦截问题。',
+            '- **便携免安装版**：`XingtuLocation-Windows-x64.zip` — 请先**全部解压**整个 `星图定位` 文件夹后，双击 `星图定位\星图定位.exe` 运行（已内置 `.exe.config` 防拦截配置、VC++ 运行库以及 Edge 自动回退窗口）。',
+            '- **安卓定位助手独立包**：`xingtu-android-helper.apk` — Windows 版已内置该 APK 及 ADB，此独立包供 Linux 用户或手动安装使用。',
+            '',
+            '### 首次连接说明',
+            '- **iPhone (iOS 16+)**：请确保 Windows 已安装 Microsoft Store 版 **Apple Devices** 或 **iTunes**。打开软件后点击 **「连接向导」→「一键在 iPhone 上显示开发者模式」**，按引导在手机 `设置 → 隐私与安全性 → 开发者模式` 中开启并重启即可。',
+            '- **Android (安卓)**：无需 iTunes！在手机开启 `开发者选项 → USB 调试` 并插线授权，Android 12+ 原生系统支持直连，国产 ROM 或旧版安卓点击软件内 **「一键安装并配置星图定位助手」** 即可。'
+          ) -join "`n"
+          $assets = @(
+            "XingtuLocation-Setup-x64.exe",
+            "XingtuLocation-Windows-x64.zip",
+            "windows\assets\xingtu-android-helper.apk"
+          )
           $exists = $false
           gh release view $tag > $null 2>&1
           if ($LASTEXITCODE -eq 0) { $exists = $true }
           if ($exists) {
-            gh release upload $tag "XingtuLocation-Windows-x64.zip" --clobber
+            gh release upload $tag @assets --clobber
             if (-not $isTag) {
               gh release edit $tag --target "${{ github.sha }}" --title $title --notes $notes
             }
           } else {
             if ($isTag) {
-              gh release create $tag "XingtuLocation-Windows-x64.zip" --title $title --notes $notes
+              gh release create $tag @assets --title $title --notes $notes
             } else {
-              gh release create $tag "XingtuLocation-Windows-x64.zip" --target "${{ github.sha }}" --title $title --notes $notes
+              gh release create $tag @assets --target "${{ github.sha }}" --title $title --notes $notes
             }
           }

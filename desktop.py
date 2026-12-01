@@ -19,7 +19,15 @@ gi.require_version("Adw", "1")
 gi.require_version("Pango", "1.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
-from app import APP_DIR, LocationSimulation, probe_device
+from app import (
+    APP_DIR,
+    LocationSimulation,
+    open_android_dev_options,
+    pair_ios_device,
+    probe_devices,
+    reveal_ios_developer_mode,
+    setup_android_device,
+)
 from icons import icon_widget, make_icon_texture, set_icon
 from map_view import MAP_STYLES, MapView, USER_AGENT, unproject
 from routing import (
@@ -392,8 +400,73 @@ button.search-result-btn:hover {
     background-color: @accent_soft;
 }
 
+.setup-banner {
+    background-color: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.38);
+    border-radius: 14px;
+    padding: 10px 12px;
+}
+
+.setup-banner-title {
+    font-size: 13px;
+    font-weight: 800;
+    color: @warn_text;
+}
+
+.device-switcher {
+    padding: 7px 14px 3px 14px;
+    border-top: 1px solid @divider;
+    background-color: @footer_bg;
+}
+
+.guide-step-card {
+    background-color: @card_bg;
+    border: 1px solid @card_border;
+    border-radius: 14px;
+    padding: 11px 12px;
+}
+
+.guide-step-highlight {
+    background-color: @accent_soft;
+    border: 1px solid @accent_border;
+    border-radius: 14px;
+    padding: 11px 12px;
+}
+
+.guide-step-num {
+    min-width: 24px;
+    min-height: 24px;
+    border-radius: 999px;
+    background-color: #10b981;
+    color: #ffffff;
+    font-size: 12px;
+    font-weight: 800;
+}
+
+.diag-pill {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid @card_border;
+    background-color: @surface_muted;
+    color: @text_secondary;
+}
+
+.diag-pill.ok {
+    background-color: @accent_soft;
+    border-color: @accent_border;
+    color: @accent;
+}
+
+.diag-pill.warn {
+    background-color: rgba(245, 158, 11, 0.14);
+    border-color: rgba(245, 158, 11, 0.38);
+    color: @warn_text;
+}
+
 .device-footer {
-    padding: 12px 16px;
+    padding: 12px 14px 12px 16px;
     border-top: 1px solid @divider;
     background-color: @footer_bg;
     border-bottom-left-radius: 22px;
@@ -769,6 +842,29 @@ class Window(Adw.ApplicationWindow):
         self.probing = False
         self.connected = False
         self.device_name = ""
+        self.selected_platform = "auto"
+        self.selected_serial = ""
+        self.device_info: dict = {
+            "connected": False,
+            "active_platform": "none",
+            "active_device": None,
+            "devices": [],
+            "device_name": "",
+            "status_code": "disconnected",
+            "hint": "支持 iPhone 与 Android USB 连接",
+            "ios_driver_missing": False,
+            "adb_available": False,
+            "helper_apk_available": False,
+        }
+        self.helper_busy = False
+        self._setup_banner_key = ""
+        self._guide_window: Gtk.Window | None = None
+        self._guide_feedback: Gtk.Label | None = None
+        self._guide_ios_pills: Gtk.Box | None = None
+        self._guide_and_pills: Gtk.Box | None = None
+        self._guide_stack: Gtk.Stack | None = None
+        self._guide_tab_ios: Gtk.ToggleButton | None = None
+        self._guide_tab_and: Gtk.ToggleButton | None = None
         self.searching = False
         self.needs_restore = False
         self.dock_collapsed = False
@@ -931,6 +1027,17 @@ class Window(Adw.ApplicationWindow):
 
         util_pill = hbox(2)
         util_pill.add_css_class("floating-pill")
+
+        guide_btn = Gtk.Button()
+        guide_btn.add_css_class("hud-map-btn")
+        guide_btn.set_tooltip_text("新手连接向导（iPhone 开发者模式 / 安卓设置）")
+        guide_inner = hbox(5)
+        guide_inner.append(self._register_icon(icon_widget("help", 15), "help", 15))
+        guide_inner.append(make_label("连接向导"))
+        guide_btn.set_child(guide_inner)
+        guide_btn.connect("clicked", lambda _: self._open_setup_guide())
+        util_pill.append(guide_btn)
+
         theme_btn = Gtk.Button()
         theme_btn.add_css_class("hud-map-btn")
         theme_btn.set_tooltip_text("切换深色/浅色界面")
@@ -1005,11 +1112,11 @@ class Window(Adw.ApplicationWindow):
         title_box = vbox(1)
         title_box.set_hexpand(True)
         title_box.append(make_label("星图定位", "brand-title"))
-        title_box.append(make_label("iOS 位置模拟与跑步轨迹工作室", "muted-note"))
+        title_box.append(make_label("iOS & Android 位置模拟与跑步工作室", "muted-note"))
         brand_row.append(title_box)
-        badge = make_label("V3", "brand-badge")
-        badge.set_valign(Gtk.Align.CENTER)
-        brand_row.append(badge)
+        self.platform_badge = make_label("双端", "brand-badge")
+        self.platform_badge.set_valign(Gtk.Align.CENTER)
+        brand_row.append(self.platform_badge)
         header.append(brand_row)
 
         # Mode segmented switch
@@ -1050,6 +1157,18 @@ class Window(Adw.ApplicationWindow):
         body.set_margin_end(16)
         body.set_margin_top(14)
         body.set_margin_bottom(14)
+
+        # Contextual Onboarding / Diagnostic Action Banner
+        self.setup_banner = vbox(6)
+        self.setup_banner.add_css_class("setup-banner")
+        self.setup_banner.set_visible(False)
+        self.setup_banner_title = make_label("", "setup-banner-title", wrap=True)
+        self.setup_banner_desc = make_label("", "muted-note", wrap=True)
+        self.setup_banner_actions = hbox(6)
+        self.setup_banner.append(self.setup_banner_title)
+        self.setup_banner.append(self.setup_banner_desc)
+        self.setup_banner.append(self.setup_banner_actions)
+        body.append(self.setup_banner)
 
         # Search Pill
         search_pill = hbox(4)
@@ -1104,6 +1223,12 @@ class Window(Adw.ApplicationWindow):
         cta_dock.append(self.cta_stack)
         dock.append(cta_dock)
 
+        # Multi-device switcher (visible when 2+ devices are plugged in)
+        self.device_switcher = hbox(6)
+        self.device_switcher.add_css_class("device-switcher")
+        self.device_switcher.set_visible(False)
+        dock.append(self.device_switcher)
+
         # Bottom Device Status Footer
         footer = hbox(10)
         footer.add_css_class("device-footer")
@@ -1114,12 +1239,18 @@ class Window(Adw.ApplicationWindow):
 
         dev_text = vbox(1)
         dev_text.set_hexpand(True)
-        self.device_title = make_label("正在检测 iPhone…", "place-title", ellipsize=True)
-        self.device_sub = make_label("请用数据线连接并保持信任", "muted-note", ellipsize=True)
+        self.device_title = make_label("正在检测手机…", "place-title", ellipsize=True)
+        self.device_sub = make_label("支持 iPhone 与 Android USB 连接", "muted-note", ellipsize=True)
         dev_text.append(self.device_title)
         dev_text.append(self.device_sub)
         footer.append(dev_text)
-        footer.append(self._register_icon(icon_widget("iphone", 18), "iphone", 18, "muted"))
+
+        footer_guide = Gtk.Button(label="向导")
+        footer_guide.add_css_class("chip-btn")
+        footer_guide.set_valign(Gtk.Align.CENTER)
+        footer_guide.set_tooltip_text("打开新手连接向导")
+        footer_guide.connect("clicked", lambda _: self._open_setup_guide())
+        footer.append(footer_guide)
         dock.append(footer)
 
         return dock
@@ -2134,11 +2265,16 @@ class Window(Adw.ApplicationWindow):
         self.map.set_runner_state(False)
         self.map.set_route_editable(True)
 
+        is_android = self.simulation.active_platform == "android"
         if self.closing:
             if not restored:
                 dialog = Adw.AlertDialog(
                     heading="未能确认真实定位已恢复",
-                    body="如果手机位置仍停留在模拟坐标，请重启 iPhone。",
+                    body=(
+                        "如果手机位置仍停留在模拟坐标，请开关一次手机定位服务或重启手机。"
+                        if is_android
+                        else "如果手机位置仍停留在模拟坐标，请重启 iPhone。"
+                    ),
                 )
                 dialog.add_response("ok", "知道了")
                 dialog.connect("response", lambda _d, _r: self.destroy())
@@ -2148,7 +2284,9 @@ class Window(Adw.ApplicationWindow):
             return GLib.SOURCE_REMOVE
 
         self._message(
-            "已恢复 iPhone 真实定位" if restored else "已停止模拟；若手机定位未恢复请重启 iPhone",
+            ("已恢复 Android 真实定位" if is_android else "已恢复 iPhone 真实定位")
+            if restored
+            else ("已停止模拟；如位置未刷新请开关一次手机定位" if is_android else "已停止模拟；若手机定位未恢复请重启 iPhone"),
             warn=not restored,
         )
         self._update_controls()
@@ -2164,17 +2302,27 @@ class Window(Adw.ApplicationWindow):
         self._refresh_device_labels()
         if not self.probing:
             self.probing = True
-            spawn_worker(probe_device, self._probe_done)
+            pref_plat = self.selected_platform
+            pref_serial = self.selected_serial
+            spawn_worker(lambda: probe_devices(pref_plat, pref_serial), self._probe_done)
         return GLib.SOURCE_CONTINUE
 
     def _probe_done(self, result, error) -> bool:
         self.probing = False
         if not self.closing:
-            if error is None and isinstance(result, tuple):
-                self.connected, self.device_name = result
+            if error is None and isinstance(result, dict):
+                self.device_info = result
+                self.connected = bool(result.get("connected"))
+                self.device_name = str(result.get("device_name") or "")
+                active = result.get("active_device")
+                if isinstance(active, dict):
+                    self.simulation.set_target(str(active.get("platform", "auto")), str(active.get("serial", "")))
+                else:
+                    self.simulation.set_target(self.selected_platform, self.selected_serial)
             else:
                 self.connected, self.device_name = False, ""
             self._refresh_device_labels("无法读取设备列表" if error else None)
+            self._refresh_guide_diagnostics()
         return GLib.SOURCE_REMOVE
 
     def _on_sim_state(self) -> bool:
@@ -2183,6 +2331,129 @@ class Window(Adw.ApplicationWindow):
             self._update_controls()
         return GLib.SOURCE_REMOVE
 
+    def _run_helper_action(self, fn, working_msg: str, in_guide: bool = False) -> None:
+        if self.helper_busy:
+            return
+        self.helper_busy = True
+        if in_guide:
+            self._guide_message(working_msg)
+        else:
+            self._message(working_msg)
+
+        def done(res, err) -> bool:
+            self.helper_busy = False
+            if self.closing:
+                return GLib.SOURCE_REMOVE
+            if err:
+                msg, warn = str(err), True
+            elif isinstance(res, dict):
+                msg = str(res.get("message") or ("操作完成" if res.get("ok") else "操作未完成"))
+                warn = (not res.get("ok")) or bool(res.get("needs_manual_select")) or res.get("status_code") == "dev_mode_off"
+            else:
+                msg, warn = "操作完成", False
+            if in_guide:
+                self._guide_message(msg, warn=warn)
+            else:
+                self._message(msg, warn=warn)
+            self._refresh_device()
+            return GLib.SOURCE_REMOVE
+
+        spawn_worker(fn, done)
+
+    def _clear_box(self, box: Gtk.Box) -> None:
+        child = box.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            box.remove(child)
+            child = nxt
+
+    def _render_setup_banner(self) -> None:
+        info = self.device_info
+        code = self.simulation.last_error_code or str(info.get("status_code") or "")
+        active = info.get("active_device") or {}
+        serial = str(active.get("serial") or "")
+
+        key = ""
+        title = ""
+        desc = ""
+        actions: list[tuple[str, str, object]] = []
+
+        if code == "dev_mode_off":
+            key = "dev_mode_off"
+            title = "iPhone 尚未开启「开发者模式」（首次必做）"
+            desc = "Apple 默认隐藏该入口。先点下方按钮在手机设置里显示它，再前往 设置 → 隐私与安全性 → 开发者模式 开启并重启。"
+            actions = [
+                ("一键显示开发者模式", "cta-primary", lambda _: self._run_helper_action(lambda: reveal_ios_developer_mode(serial), "正在向 iPhone 发送显示「开发者模式」请求…")),
+                ("查看步骤", "chip-btn", lambda _: self._open_setup_guide("ios")),
+            ]
+        elif code in ("needs_trust", "device_locked"):
+            key = "needs_trust"
+            title = "请解锁 iPhone 并点击「信任此电脑」"
+            desc = "首次连接需在手机屏幕确认信任并输入锁屏密码。"
+            actions = [
+                ("触发信任弹窗", "cta-primary", lambda _: self._run_helper_action(lambda: pair_ios_device(serial), "正在触发 iPhone 信任弹窗，请在手机屏幕点击信任…")),
+                ("查看步骤", "chip-btn", lambda _: self._open_setup_guide("ios")),
+            ]
+        elif code == "android_unauthorized":
+            key = "android_unauthorized"
+            title = "请在安卓手机点击「允许 USB 调试」"
+            desc = "解锁手机并在弹窗勾选「一律允许此计算机进行调试」后点允许。"
+            actions = [
+                ("刷新检测", "chip-btn", lambda _: self._refresh_device()),
+                ("安卓步骤", "chip-btn", lambda _: self._open_setup_guide("android")),
+            ]
+        elif code == "android_need_mock_app":
+            key = "android_need_mock_app"
+            title = "需要配置安卓模拟位置权限"
+            desc = "点击下方按钮安装或授权「星图定位助手」，如系统拦截会自动在手机打开开发者选项。"
+            actions = [
+                ("一键配置助手", "cta-primary", lambda _: self._run_helper_action(lambda: setup_android_device(serial), "正在配置安卓定位助手…")),
+                ("打开开发者选项", "chip-btn", lambda _: self._run_helper_action(lambda: open_android_dev_options(serial), "正在手机上打开开发者选项…")),
+            ]
+
+        if not key:
+            self._setup_banner_key = ""
+            self.setup_banner.set_visible(False)
+            return
+        self.setup_banner.set_visible(True)
+        if key == self._setup_banner_key:
+            return
+        self._setup_banner_key = key
+        self.setup_banner_title.set_text(title)
+        self.setup_banner_desc.set_text(desc)
+        self._clear_box(self.setup_banner_actions)
+        for label, css_cls, cb in actions:
+            btn = Gtk.Button(label=label)
+            btn.add_css_class(css_cls)
+            btn.connect("clicked", cb)
+            self.setup_banner_actions.append(btn)
+
+    def _render_device_switcher(self) -> None:
+        devices = self.device_info.get("devices") or []
+        if len(devices) < 2:
+            self.device_switcher.set_visible(False)
+            return
+        self.device_switcher.set_visible(True)
+        self._clear_box(self.device_switcher)
+        active = self.device_info.get("active_device") or {}
+        active_serial = active.get("serial")
+        for dev in devices:
+            plat = str(dev.get("platform") or "ios")
+            ser = str(dev.get("serial") or "")
+            tag = "Android" if plat == "android" else "iOS"
+            btn = Gtk.Button(label=f"{tag} · {dev.get('name') or tag}")
+            btn.add_css_class("chip-btn")
+            if ser == active_serial:
+                btn.add_css_class("active-chip")
+            btn.connect("clicked", self._on_select_device, plat, ser)
+            self.device_switcher.append(btn)
+
+    def _on_select_device(self, _btn, platform: str, serial: str) -> None:
+        self.selected_platform = platform
+        self.selected_serial = serial
+        self.simulation.set_target(platform, serial)
+        self._refresh_device()
+
     def _refresh_device_labels(self, fallback: str | None = None) -> None:
         self.status_dot.remove_css_class("connected")
         self.status_dot.remove_css_class("running")
@@ -2190,19 +2461,27 @@ class Window(Adw.ApplicationWindow):
 
         phase = self.simulation.phase
         mode = self.simulation.mode
+        info = self.device_info
+        plat = str(info.get("active_platform") or "none")
+        status_code = str(info.get("status_code") or "disconnected")
+        hint = str(info.get("hint") or "支持 iPhone 与 Android USB 连接")
+
+        self.platform_badge.set_text("iOS" if plat == "ios" else ("Android" if plat == "android" else "双端"))
 
         if self.connected:
-            title = f"已连接 · {self.device_name or 'iPhone'}"
+            plat_tag = "Android" if plat == "android" else "iOS"
+            title = f"已连接 · {self.device_name or plat_tag}"
         else:
-            title = fallback or "未检测到 iPhone"
+            title = fallback or "未检测到手机"
         self.device_title.set_text(title)
 
+        is_and_sim = (self.simulation.active_platform if mode != "idle" else plat) == "android"
         if phase == "connecting":
             self.status_dot.add_css_class("retrying")
-            self.device_sub.set_text("正在建立 iOS 开发者定位隧道…")
+            self.device_sub.set_text("正在建立 Android 模拟定位通道…" if is_and_sim else "正在建立 iOS 开发者定位隧道…")
         elif phase == "retrying":
             self.status_dot.add_css_class("retrying")
-            self.device_sub.set_text("连接中断，正在自动重连…")
+            self.device_sub.set_text(self.simulation.last_detail or "连接中断，正在自动重连…")
         elif phase == "sending":
             if mode == "running":
                 self.status_dot.add_css_class("running")
@@ -2210,11 +2489,246 @@ class Window(Adw.ApplicationWindow):
             else:
                 self.status_dot.add_css_class("connected")
                 self.device_sub.set_text("模拟定位维持中 · 自动保活")
+        elif status_code in ("dev_mode_off", "needs_trust", "device_locked", "android_unauthorized", "android_need_mock_app"):
+            self.status_dot.add_css_class("retrying")
+            self.device_sub.set_text(hint)
         elif self.connected:
             self.status_dot.add_css_class("connected")
-            self.device_sub.set_text("USB 就绪 · 点击开始即可模拟")
+            self.device_sub.set_text(hint)
         else:
-            self.device_sub.set_text("请使用数据线连接并信任此电脑")
+            self.device_sub.set_text(hint)
+
+        self._render_setup_banner()
+        self._render_device_switcher()
+
+    # ---------- Interactive Setup & Onboarding Guide Dialog ----------
+
+    def _guide_message(self, text: str, warn: bool = False) -> None:
+        if self._guide_feedback is None:
+            return
+        self._guide_feedback.set_text(text)
+        self._guide_feedback.set_visible(bool(text))
+        if warn:
+            self._guide_feedback.add_css_class("feedback-warn")
+        else:
+            self._guide_feedback.remove_css_class("feedback-warn")
+
+    def _make_diag_pill(self, text: str, cls: str = "") -> Gtk.Label:
+        lbl = make_label(text, "diag-pill")
+        if cls:
+            lbl.add_css_class(cls)
+        return lbl
+
+    def _refresh_guide_diagnostics(self) -> None:
+        if self._guide_ios_pills is None or self._guide_and_pills is None:
+            return
+        self._clear_box(self._guide_ios_pills)
+        self._clear_box(self._guide_and_pills)
+
+        devices = self.device_info.get("devices") or []
+        ios_dev = next((d for d in devices if d.get("platform") == "ios"), None)
+        and_dev = next((d for d in devices if d.get("platform") == "android"), None)
+
+        if not ios_dev:
+            self._guide_ios_pills.append(self._make_diag_pill("未检测到 iPhone"))
+        else:
+            self._guide_ios_pills.append(self._make_diag_pill(f"✓ 已接入 {ios_dev.get('name') or 'iPhone'}", "ok"))
+            self._guide_ios_pills.append(
+                self._make_diag_pill("✓ 已信任此电脑", "ok") if ios_dev.get("paired") else self._make_diag_pill("✗ 待信任此电脑", "warn")
+            )
+            if ios_dev.get("has_dev_mode"):
+                if ios_dev.get("dev_mode_enabled") is True:
+                    self._guide_ios_pills.append(self._make_diag_pill("✓ 开发者模式已开启", "ok"))
+                elif ios_dev.get("dev_mode_enabled") is False:
+                    self._guide_ios_pills.append(self._make_diag_pill("✗ 开发者模式未开启", "warn"))
+
+        self._guide_and_pills.append(
+            self._make_diag_pill("✓ ADB 就绪", "ok") if self.device_info.get("adb_available") else self._make_diag_pill("✗ 未安装 adb (android-tools)", "warn")
+        )
+        if not and_dev:
+            self._guide_and_pills.append(self._make_diag_pill("未检测到安卓设备"))
+        elif and_dev.get("status_code") == "android_unauthorized":
+            self._guide_and_pills.append(self._make_diag_pill("✗ 等待手机点击允许 USB 调试", "warn"))
+        else:
+            self._guide_and_pills.append(self._make_diag_pill(f"✓ 已接入 {and_dev.get('name') or 'Android'}", "ok"))
+            if and_dev.get("helper_mock_allowed"):
+                self._guide_and_pills.append(self._make_diag_pill("✓ 星图定位助手已授权", "ok"))
+            elif and_dev.get("supports_cmd_location"):
+                self._guide_and_pills.append(self._make_diag_pill("✓ 支持免安装直连 / 可装助手", "ok"))
+            else:
+                self._guide_and_pills.append(self._make_diag_pill("✗ 需配置模拟位置应用", "warn"))
+
+    def _make_step_card(self, num: str, title: str, body: str, highlight: bool = False, actions: list[tuple[str, str, object]] | None = None) -> Gtk.Box:
+        card = hbox(10)
+        card.add_css_class("guide-step-highlight" if highlight else "guide-step-card")
+        badge = make_label(num, "guide-step-num")
+        badge.set_halign(Gtk.Align.CENTER)
+        badge.set_valign(Gtk.Align.START)
+        badge.set_xalign(0.5)
+        card.append(badge)
+
+        content = vbox(4)
+        content.set_hexpand(True)
+        content.append(make_label(title, "place-title", wrap=True))
+        content.append(make_label(body, "muted-note", wrap=True))
+        if actions:
+            row = hbox(8)
+            row.set_margin_top(4)
+            for lbl, css_cls, cb in actions:
+                b = Gtk.Button(label=lbl)
+                b.add_css_class(css_cls)
+                b.connect("clicked", cb)
+                row.append(b)
+            content.append(row)
+        card.append(content)
+        return card
+
+    def _open_setup_guide(self, preferred_tab: str | None = None) -> None:
+        if self._guide_window is None:
+            win = Gtk.Window(title="手机连接与新手向导", transient_for=self, modal=True)
+            win.add_css_class("xingtu-root")
+            win.set_default_size(580, 620)
+            win.set_resizable(True)
+            win.connect("close-request", self._on_guide_close)
+
+            root = vbox(12)
+            root.set_margin_start(18)
+            root.set_margin_end(18)
+            root.set_margin_top(16)
+            root.set_margin_bottom(16)
+
+            header = vbox(2)
+            header.append(make_label("手机连接与新手向导", "brand-title"))
+            header.append(make_label("首次使用按步骤配置一次即可，后续插线即用", "muted-note"))
+            root.append(header)
+
+            tabs = hbox(4)
+            tabs.add_css_class("segmented")
+            tabs.set_homogeneous(True)
+            tab_ios = Gtk.ToggleButton(label="iPhone (iOS)")
+            tab_ios.set_active(True)
+            tab_and = Gtk.ToggleButton(label="Android (安卓)")
+            tab_and.set_group(tab_ios)
+            tabs.append(tab_ios)
+            tabs.append(tab_and)
+            root.append(tabs)
+
+            fb = make_label("", "feedback-banner", wrap=True)
+            fb.set_visible(False)
+            root.append(fb)
+            self._guide_feedback = fb
+
+            stack = Gtk.Stack()
+            stack.set_vexpand(True)
+            stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+            stack.set_transition_duration(140)
+
+            # iOS page
+            ios_scroll = Gtk.ScrolledWindow()
+            ios_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            ios_page = vbox(9)
+            ios_pills = hbox(6)
+            self._guide_ios_pills = ios_pills
+            ios_page.append(ios_pills)
+            ios_page.append(self._make_step_card(
+                "1", "连接数据线并确认 usbmuxd 运行",
+                "使用带数据传输功能的 USB 线连接 iPhone，确保系统 usbmuxd 服务正在运行。",
+            ))
+            ios_page.append(self._make_step_card(
+                "2", "解锁 iPhone 并点击「信任此电脑」",
+                "解锁屏幕并在弹窗点击「信任」后输入锁屏密码。若未弹窗可点下方按钮触发：",
+                actions=[("触发「信任此电脑」弹窗", "chip-btn", lambda _: self._run_helper_action(pair_ios_device, "正在触发 iPhone 信任弹窗，请在手机屏幕点击信任…", in_guide=True))],
+            ))
+            ios_page.append(self._make_step_card(
+                "3", "一键显示隐藏的「开发者模式」入口（iOS 16+ 必做）",
+                "新 iPhone 在系统设置里默认看不到「开发者模式」开关！先点下方按钮，软件会立即让该开关显示出来：",
+                highlight=True,
+                actions=[("一键在 iPhone 上显示开发者模式", "cta-primary", lambda _: self._run_helper_action(reveal_ios_developer_mode, "正在通过 AMFI 在 iPhone 上显示「开发者模式」…", in_guide=True))],
+            ))
+            ios_page.append(self._make_step_card(
+                "4", "在 iPhone 上开启「开发者模式」并重启",
+                "打开手机 设置 → 隐私与安全性 → 滑到最底部 → 开发者模式 → 打开开关，按提示点击「重新启动」。",
+            ))
+            ios_page.append(self._make_step_card(
+                "5", "重启后确认开启",
+                "重启解锁后，弹窗点击「打开」并输入锁屏密码。回到本软件即可开始定位或模拟跑步！",
+            ))
+            ios_scroll.set_child(ios_page)
+            stack.add_named(ios_scroll, "ios")
+
+            # Android page
+            and_scroll = Gtk.ScrolledWindow()
+            and_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            and_page = vbox(9)
+            and_pills = hbox(6)
+            self._guide_and_pills = and_pills
+            and_page.append(and_pills)
+            and_page.append(self._make_step_card(
+                "1", "开启手机「开发者选项」",
+                "打开手机 设置 → 关于手机 → 连续点击「版本号 / MIUI / HyperOS / 系统版本」7 次。",
+            ))
+            and_page.append(self._make_step_card(
+                "2", "打开「USB 调试」",
+                "进入 设置 → 更多设置 / 系统 → 开发者选项 → 打开「USB 调试」（小米/红米建议同时开启「USB 调试（安全设置）」与「USB 安装」）。",
+            ))
+            and_page.append(self._make_step_card(
+                "3", "连接电脑并点击「允许 USB 调试」",
+                "用数据线连接电脑（USB 模式选文件传输），勾选「一律允许」并点击允许。",
+            ))
+            and_page.append(self._make_step_card(
+                "4", "配置模拟位置权限（一键完成）",
+                "Android 12+ 原生系统支持免安装直连；国产 ROM 或旧版安卓点击下方一键安装配置「星图定位助手」，如系统拦截会自动在手机打开开发者选项，在「选择模拟位置信息应用」中选中「星图定位助手」即可。",
+                highlight=True,
+                actions=[
+                    ("一键配置安卓定位助手", "cta-primary", lambda _: self._run_helper_action(setup_android_device, "正在配置安卓模拟位置权限…", in_guide=True)),
+                    ("手机打开开发者选项", "chip-btn", lambda _: self._run_helper_action(open_android_dev_options, "正在手机上打开开发者选项…", in_guide=True)),
+                ],
+            ))
+            and_scroll.set_child(and_page)
+            stack.add_named(and_scroll, "android")
+
+            root.append(stack)
+
+            def switch_tab(btn, name):
+                if btn.get_active():
+                    stack.set_visible_child_name(name)
+                    self._guide_message("")
+
+            tab_ios.connect("toggled", switch_tab, "ios")
+            tab_and.connect("toggled", switch_tab, "android")
+
+            bottom = hbox(8)
+            refresh_btn = Gtk.Button(label="重新检测设备状态")
+            refresh_btn.add_css_class("chip-btn")
+            refresh_btn.connect("clicked", lambda _: self._refresh_device())
+            bottom.append(refresh_btn)
+            sp = Gtk.Box()
+            sp.set_hexpand(True)
+            bottom.append(sp)
+            close_btn = Gtk.Button(label="我知道了")
+            close_btn.add_css_class("cta-tonal")
+            close_btn.connect("clicked", lambda _: win.set_visible(False))
+            bottom.append(close_btn)
+            root.append(bottom)
+
+            win.set_child(root)
+            self._guide_window = win
+            self._guide_stack = stack
+            self._guide_tab_ios = tab_ios
+            self._guide_tab_and = tab_and
+
+        target_tab = preferred_tab or ("android" if self.device_info.get("active_platform") == "android" else "ios")
+        if target_tab == "android" and self._guide_tab_and is not None:
+            self._guide_tab_and.set_active(True)
+        elif self._guide_tab_ios is not None:
+            self._guide_tab_ios.set_active(True)
+        self._guide_message("")
+        self._refresh_guide_diagnostics()
+        self._guide_window.present()
+
+    def _on_guide_close(self, win: Gtk.Window) -> bool:
+        win.set_visible(False)
+        return True
 
     def _update_controls(self) -> None:
         enabled = not self.busy and not self.closing

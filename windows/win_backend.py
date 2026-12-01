@@ -1,4 +1,4 @@
-"""Local HTTP backend and tile proxy shared by the Windows WebView2 shell."""
+"""Local HTTP backend and tile proxy shared by the Windows WebView2 / Browser App shell."""
 
 from __future__ import annotations
 
@@ -28,7 +28,14 @@ BASE_DIR = (
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
-from app import LocationSimulation, probe_device_detail  # noqa: E402
+from app import (  # noqa: E402
+    LocationSimulation,
+    open_android_dev_options,
+    pair_ios_device,
+    probe_devices,
+    reveal_ios_developer_mode,
+    setup_android_device,
+)
 from routing import (  # noqa: E402
     RoadRouter,
     RouteTrack,
@@ -40,7 +47,7 @@ from routing import (  # noqa: E402
 )
 
 WEB_DIR = BASE_DIR / "windows" / "web"
-USER_AGENT = "XingtuLocationDesktop/3.0"
+USER_AGENT = "XingtuLocationDesktop/4.0"
 GEOCODER = "https://nominatim.openstreetmap.org/search"
 OSM_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 SAT_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
@@ -233,9 +240,24 @@ class StudioController:
         self.last_run_snapshot: RunSnapshot | None = None
         self.needs_restore = False
 
-        self.connected = False
-        self.device_name = ""
-        self.driver_missing = False
+        self.selected_platform = "auto"
+        self.selected_serial = ""
+        self.device_info: dict[str, Any] = {
+            "connected": False,
+            "active_platform": "none",
+            "active_device": None,
+            "devices": [],
+            "device_name": "",
+            "driver_missing": False,
+            "ios_driver_missing": False,
+            "adb_available": False,
+            "helper_apk_available": False,
+            "status_code": "disconnected",
+            "hint": "正在检测 iPhone / Android 设备…",
+        }
+        self.last_heartbeat = time.monotonic()
+        self.client_seen = False
+
         self._stop_probe = threading.Event()
         self._probe_thread = threading.Thread(target=self._probe_loop, daemon=True, name="win-usb-probe")
         self._probe_thread.start()
@@ -244,16 +266,26 @@ class StudioController:
         with self.lock:
             self.last_run_snapshot = snap
 
+    def refresh_devices_now(self) -> dict[str, Any]:
+        with self.lock:
+            pref_plat = self.selected_platform
+            pref_serial = self.selected_serial
+        try:
+            info = probe_devices(pref_plat, pref_serial)
+        except Exception:
+            return dict(self.device_info)
+        with self.lock:
+            self.device_info = info
+            active = info.get("active_device")
+            if isinstance(active, dict):
+                self.simulation.set_target(str(active.get("platform", "auto")), str(active.get("serial", "")))
+            else:
+                self.simulation.set_target(self.selected_platform, self.selected_serial)
+        return info
+
     def _probe_loop(self) -> None:
         while not self._stop_probe.is_set():
-            try:
-                connected, name, driver_missing = probe_device_detail()
-            except Exception:
-                connected, name, driver_missing = False, "", False
-            with self.lock:
-                self.connected = connected
-                self.device_name = name
-                self.driver_missing = driver_missing
+            self.refresh_devices_now()
             self._stop_probe.wait(3.0)
 
     def _load_history(self) -> list[dict[str, Any]]:
@@ -270,8 +302,8 @@ class StudioController:
 
     def _load_prefs(self) -> dict[str, Any]:
         defaults: dict[str, Any] = {
-            "color_scheme": "system",  # "system" | "dark" | "light"
-            "map_style": "dark",       # "dark" | "voyager" | "osm" | "satellite"
+            "color_scheme": "system",
+            "map_style": "dark",
             "speed_kmh": 11.0,
             "loop_mode": "loop",
             "snap_to_road": True,
@@ -299,7 +331,19 @@ class StudioController:
         except OSError:
             pass
 
+    def select_device(self, platform: str = "auto", serial: str = "") -> dict[str, Any]:
+        with self.lock:
+            self.selected_platform = platform if platform in ("auto", "ios", "android") else "auto"
+            self.selected_serial = str(serial or "")
+            self.simulation.set_target(self.selected_platform, self.selected_serial)
+        return self.refresh_devices_now()
+
+    def touch_heartbeat(self) -> None:
+        self.last_heartbeat = time.monotonic()
+        self.client_seen = True
+
     def get_state(self) -> dict[str, Any]:
+        self.touch_heartbeat()
         with self.lock:
             snap = self.simulation.run_snapshot or self.last_run_snapshot
             snap_dict = asdict(snap) if (snap is not None and self.simulation.mode == "running") else None
@@ -311,13 +355,26 @@ class StudioController:
                     comp, rem = rem, comp
                 completed = [[p[0], p[1]] for p in comp]
                 remaining = [[p[0], p[1]] for p in rem]
+            dev = dict(self.device_info)
             return {
-                "connected": self.connected,
-                "device_name": self.device_name,
-                "driver_missing": self.driver_missing,
+                "connected": bool(dev.get("connected")),
+                "device_name": str(dev.get("device_name") or ""),
+                "driver_missing": bool(dev.get("driver_missing")),
+                "ios_driver_missing": bool(dev.get("ios_driver_missing")),
+                "adb_available": bool(dev.get("adb_available")),
+                "helper_apk_available": bool(dev.get("helper_apk_available")),
+                "active_platform": str(dev.get("active_platform") or "none"),
+                "active_device": dev.get("active_device"),
+                "devices": list(dev.get("devices") or []),
+                "status_code": str(dev.get("status_code") or "disconnected"),
+                "hint": str(dev.get("hint") or ""),
+                "selected_platform": self.selected_platform,
+                "selected_serial": self.selected_serial,
+                "sim_platform": self.simulation.active_platform,
                 "mode": self.simulation.mode,
                 "phase": self.simulation.phase,
                 "detail": self.simulation.last_detail,
+                "error_code": self.simulation.last_error_code,
                 "needs_restore": self.needs_restore,
                 "run_snapshot": snap_dict,
                 "completed_path": completed,
@@ -332,7 +389,15 @@ class StudioController:
 
     def update_prefs(self, updates: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
-            for key in ("color_scheme", "map_style", "speed_kmh", "loop_mode", "snap_to_road", "natural_variation", "follow_runner"):
+            for key in (
+                "color_scheme",
+                "map_style",
+                "speed_kmh",
+                "loop_mode",
+                "snap_to_road",
+                "natural_variation",
+                "follow_runner",
+            ):
                 if key in updates:
                     self.prefs[key] = updates[key]
             self._save_prefs()
@@ -488,6 +553,24 @@ class StudioController:
                 self.needs_restore = False
         return cleared
 
+    def ios_pair(self, serial: str | None = None) -> dict[str, Any]:
+        res = pair_ios_device(serial)
+        self.refresh_devices_now()
+        return res
+
+    def ios_reveal_dev_mode(self, serial: str | None = None) -> dict[str, Any]:
+        res = reveal_ios_developer_mode(serial)
+        self.refresh_devices_now()
+        return res
+
+    def android_setup(self, serial: str | None = None) -> dict[str, Any]:
+        res = setup_android_device(serial)
+        self.refresh_devices_now()
+        return res
+
+    def android_open_dev_options(self, serial: str | None = None) -> dict[str, Any]:
+        return open_android_dev_options(serial)
+
     def shutdown(self) -> bool:
         self._stop_probe.set()
         cleared = True
@@ -573,6 +656,22 @@ def create_server(controller: StudioController, port: int = 0) -> ThreadingHTTPS
                     self._send_json({"places": places})
                 elif path == "/api/prefs":
                     self._send_json({"prefs": controller.update_prefs(body)})
+                elif path == "/api/device/select":
+                    info = controller.select_device(str(body.get("platform", "auto")), str(body.get("serial", "")))
+                    self._send_json(info)
+                elif path == "/api/device/refresh":
+                    self._send_json(controller.refresh_devices_now())
+                elif path == "/api/ios/pair":
+                    self._send_json(controller.ios_pair(body.get("serial")))
+                elif path == "/api/ios/reveal_dev_mode":
+                    self._send_json(controller.ios_reveal_dev_mode(body.get("serial")))
+                elif path == "/api/android/setup":
+                    self._send_json(controller.android_setup(body.get("serial")))
+                elif path == "/api/android/open_dev_options":
+                    self._send_json(controller.android_open_dev_options(body.get("serial")))
+                elif path == "/api/heartbeat":
+                    controller.touch_heartbeat()
+                    self._send_json({"ok": True})
                 elif path == "/api/pin/start":
                     self._send_json(controller.start_pin(float(body["lat"]), float(body["lon"]), body.get("name", "地图选点")))
                 elif path == "/api/history/delete":

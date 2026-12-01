@@ -3,3 +3,11 @@ __pycache__/
 *.pyc
 *.tmp
 route.gpx
+build/
+dist/
+windows/platform-tools/
+windows/assets/
+android-helper/dist/
+*.zip
+*.apk
+*.exe

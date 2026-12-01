@@ -934,23 +934,310 @@ function applyRunTelemetry(snap, completed, remaining) {
   $("hud-pause-icon").innerHTML = paused ? playSvg : pauseSvg;
 }
 
-function updateDeviceStatus(state) {
-  const dot = $("status-dot");
-  dot.className = "status-dot";
-  if (state.connected) {
-    $("device-title").textContent = `已连接 · ${state.device_name || "iPhone"}`;
-  } else if (state.driver_missing) {
-    $("device-title").textContent = "未检测到 Apple 驱动服务";
+let lastDeviceState = null;
+let guideTab = "ios";
+let setupActionKey = "";
+let helperActionBusy = false;
+
+/* Modern Web Guidance: discrete display transition & top-layer exit fallback */
+let _supportsDisplayTransition;
+function canTransitionDisplay() {
+  if (_supportsDisplayTransition !== undefined) return _supportsDisplayTransition;
+  if (!window.CSS?.supports?.("transition-behavior", "allow-discrete") || !document.body) {
+    return false;
+  }
+  const probe = document.createElement("div");
+  probe.style.cssText = "transition: display 1s allow-discrete !important; display: block;";
+  document.body.appendChild(probe);
+  getComputedStyle(probe).display;
+  probe.style.display = "none";
+  _supportsDisplayTransition = getComputedStyle(probe).display === "block";
+  probe.remove();
+  return _supportsDisplayTransition;
+}
+
+function supportsTopLayerExit() {
+  return Boolean(window.CSS?.supports?.("overlay", "auto")) && canTransitionDisplay();
+}
+
+async function closeTopLayer(dialog) {
+  if (!dialog.open) return;
+  if (!supportsTopLayerExit()) {
+    dialog.setAttribute("data-closing", "");
+    const animations = dialog.getAnimations({ subtree: true });
+    if (animations.length > 0) {
+      await Promise.race([
+        Promise.allSettled(animations.map((a) => a.finished)),
+        new Promise((r) => setTimeout(r, 400)),
+      ]);
+    }
+    if (!dialog.hasAttribute("data-closing")) return;
+    dialog.removeAttribute("data-closing");
+  }
+  dialog.close();
+}
+
+function showGuideFeedback(text, warn = false) {
+  const el = $("guide-feedback");
+  if (!el) return;
+  el.textContent = text;
+  el.hidden = !text;
+  el.classList.toggle("warn", Boolean(warn));
+}
+
+function setGuideTab(tab) {
+  guideTab = tab === "android" ? "android" : "ios";
+  $("guide-tab-ios").classList.toggle("active", guideTab === "ios");
+  $("guide-tab-ios").setAttribute("aria-selected", String(guideTab === "ios"));
+  $("guide-tab-android").classList.toggle("active", guideTab === "android");
+  $("guide-tab-android").setAttribute("aria-selected", String(guideTab === "android"));
+  $("guide-panel-ios").hidden = guideTab !== "ios";
+  $("guide-panel-android").hidden = guideTab !== "android";
+}
+
+function openSetupGuide(preferredTab = null) {
+  const dialog = $("setup-guide-dialog");
+  if (!dialog) return;
+  if (preferredTab) {
+    setGuideTab(preferredTab);
+  } else if (lastDeviceState?.active_platform === "android") {
+    setGuideTab("android");
   } else {
-    $("device-title").textContent = "未检测到 iPhone";
+    setGuideTab("ios");
+  }
+  showGuideFeedback("");
+  renderGuideDiagnostics(lastDeviceState);
+  if (!dialog.open) dialog.showModal();
+}
+
+function makeDiagPill(text, cls = "") {
+  const span = document.createElement("span");
+  span.className = `diag-pill${cls ? " " + cls : ""}`;
+  span.textContent = text;
+  return span;
+}
+
+function renderGuideDiagnostics(state) {
+  const iosBox = $("ios-status-pills");
+  const andBox = $("android-status-pills");
+  if (!iosBox || !andBox) return;
+  iosBox.replaceChildren();
+  andBox.replaceChildren();
+
+  const devices = state?.devices || [];
+  const iosDev = devices.find((d) => d.platform === "ios") || null;
+  const andDev = devices.find((d) => d.platform === "android") || null;
+
+  if (state?.ios_driver_missing) {
+    iosBox.append(makeDiagPill("✗ 缺少 Apple 驱动", "warn"));
+  } else {
+    iosBox.append(makeDiagPill("✓ Apple 驱动就绪", "ok"));
   }
 
+  if (!iosDev) {
+    iosBox.append(makeDiagPill("未检测到 iPhone"));
+  } else {
+    iosBox.append(makeDiagPill(`✓ 已接入 ${iosDev.name || "iPhone"}`, "ok"));
+    if (iosDev.paired) {
+      iosBox.append(makeDiagPill("✓ 已信任此电脑", "ok"));
+    } else {
+      iosBox.append(makeDiagPill("✗ 待信任此电脑", "warn"));
+    }
+    if (iosDev.has_dev_mode) {
+      if (iosDev.dev_mode_enabled === true) {
+        iosBox.append(makeDiagPill("✓ 开发者模式已开启", "ok"));
+      } else if (iosDev.dev_mode_enabled === false) {
+        iosBox.append(makeDiagPill("✗ 开发者模式未开启", "warn"));
+      }
+    }
+  }
+
+  if (state?.adb_available) {
+    andBox.append(makeDiagPill("✓ 内置 ADB 就绪", "ok"));
+  } else {
+    andBox.append(makeDiagPill("✗ 未找到 ADB", "warn"));
+  }
+  if (!andDev) {
+    andBox.append(makeDiagPill("未检测到安卓设备"));
+  } else if (andDev.status_code === "android_unauthorized") {
+    andBox.append(makeDiagPill("✗ 等待手机点击允许 USB 调试", "warn"));
+  } else {
+    andBox.append(makeDiagPill(`✓ 已接入 ${andDev.name || "Android"}`, "ok"));
+    if (andDev.helper_mock_allowed) {
+      andBox.append(makeDiagPill("✓ 星图定位助手已授权", "ok"));
+    } else if (andDev.supports_cmd_location) {
+      andBox.append(makeDiagPill("✓ 支持免安装直连 / 可装助手", "ok"));
+    } else {
+      andBox.append(makeDiagPill("✗ 需配置模拟位置应用", "warn"));
+    }
+  }
+}
+
+async function runHelperAction(endpoint, workingMsg, inGuide = false) {
+  if (helperActionBusy) return;
+  helperActionBusy = true;
+  const targetSerial = lastDeviceState?.active_device?.serial || "";
+  if (inGuide) showGuideFeedback(workingMsg);
+  else showFeedback(workingMsg);
+  try {
+    const res = await api(endpoint, { serial: targetSerial });
+    const msg = res.message || (res.ok ? "操作完成" : "操作未完成");
+    const isWarn = !res.ok || res.needs_manual_select || res.status_code === "dev_mode_off";
+    if (inGuide) showGuideFeedback(msg, isWarn);
+    else showFeedback(msg, isWarn);
+    await pollState();
+  } catch (e) {
+    if (inGuide) showGuideFeedback(e.message, true);
+    else showFeedback(e.message, true);
+  } finally {
+    helperActionBusy = false;
+  }
+}
+
+function renderSetupBanner(state) {
+  const card = $("setup-action-card");
+  if (!card) return;
+  const code = state.error_code || state.status_code || "";
+  let key = "";
+  let title = "";
+  let desc = "";
+  let actions = [];
+
+  if (code === "dev_mode_off") {
+    key = "dev_mode_off";
+    title = "iPhone 尚未开启「开发者模式」（首次使用必做）";
+    desc = "Apple 默认隐藏该选项。点下方按钮即可在手机设置里显示它，再前往 设置 → 隐私与安全性 → 开发者模式 开启并重启。";
+    actions = [
+      {
+        label: "一键显示开发者模式",
+        cls: "cta-primary compact-cta",
+        onClick: () => runHelperAction("/api/ios/reveal_dev_mode", "正在向 iPhone 发送显示「开发者模式」请求…"),
+      },
+      { label: "查看图文步骤", cls: "chip-btn", onClick: () => openSetupGuide("ios") },
+    ];
+  } else if (code === "needs_trust" || code === "device_locked") {
+    key = "needs_trust";
+    title = "请先解锁 iPhone 并点击「信任此电脑」";
+    desc = "首次连接需要在手机屏幕上确认信任并输入锁屏密码。";
+    actions = [
+      {
+        label: "触发信任弹窗",
+        cls: "cta-primary compact-cta",
+        onClick: () => runHelperAction("/api/ios/pair", "正在触发 iPhone 信任弹窗，请在手机屏幕点击信任…"),
+      },
+      { label: "查看步骤", cls: "chip-btn", onClick: () => openSetupGuide("ios") },
+    ];
+  } else if (code === "driver_missing" && !state.connected) {
+    key = "driver_missing";
+    title = "未检测到 Apple 驱动（连接安卓无需此驱动）";
+    desc = "iPhone 用户请安装 Microsoft Store 版 Apple Devices 或 iTunes；安卓用户开启 USB 调试插线即可。";
+    actions = [
+      { label: "打开新手连接向导", cls: "chip-btn", onClick: () => openSetupGuide("ios") },
+    ];
+  } else if (code === "android_unauthorized") {
+    key = "android_unauthorized";
+    title = "请在安卓手机屏幕点击「允许 USB 调试」";
+    desc = "解锁手机并在弹出窗口勾选「一律允许此计算机进行调试」后点允许。";
+    actions = [
+      { label: "刷新检测", cls: "chip-btn", onClick: () => runHelperAction("/api/device/refresh", "正在重新检测设备…") },
+      { label: "安卓连接步骤", cls: "chip-btn", onClick: () => openSetupGuide("android") },
+    ];
+  } else if (code === "android_need_mock_app") {
+    key = "android_need_mock_app";
+    title = "需要为安卓手机配置模拟位置权限";
+    desc = "一键安装并授权「星图定位助手」，如国产系统拦截会自动帮你在手机打开开发者选项。";
+    actions = [
+      {
+        label: "一键配置安卓定位助手",
+        cls: "cta-primary compact-cta",
+        onClick: () => runHelperAction("/api/android/setup", "正在为安卓手机安装并配置星图定位助手…"),
+      },
+      {
+        label: "手机打开开发者选项",
+        cls: "chip-btn",
+        onClick: () => runHelperAction("/api/android/open_dev_options", "正在手机上打开开发者选项…"),
+      },
+    ];
+  }
+
+  if (!key) {
+    setupActionKey = "";
+    card.hidden = true;
+    return;
+  }
+  card.hidden = false;
+  if (key === setupActionKey) return;
+  setupActionKey = key;
+  $("setup-action-title").textContent = title;
+  $("setup-action-desc").textContent = desc;
+  const btnRow = $("setup-action-btns");
+  btnRow.replaceChildren();
+  actions.forEach((act) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = act.cls;
+    b.textContent = act.label;
+    b.onclick = act.onClick;
+    btnRow.append(b);
+  });
+}
+
+function renderDeviceSwitcher(state) {
+  const box = $("device-switcher");
+  if (!box) return;
+  const devices = state.devices || [];
+  if (devices.length < 2) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  box.replaceChildren();
+  const activeSerial = state.active_device?.serial || "";
+  devices.forEach((d) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "dev-chip" + (d.serial === activeSerial ? " active" : "");
+    const tag = d.platform === "android" ? "Android" : "iOS";
+    btn.textContent = `${tag} · ${d.name || tag}`;
+    btn.onclick = async () => {
+      try {
+        await api("/api/device/select", { platform: d.platform, serial: d.serial });
+        await pollState();
+      } catch (e) {
+        showFeedback(e.message, true);
+      }
+    };
+    box.append(btn);
+  });
+}
+
+function updateDeviceStatus(state) {
+  lastDeviceState = state;
+  const dot = $("status-dot");
+  dot.className = "status-dot";
+
+  const plat = state.active_platform || "none";
+  const badge = $("platform-badge");
+  if (badge) {
+    badge.textContent = plat === "ios" ? "iOS" : (plat === "android" ? "Android" : "双端");
+  }
+
+  if (state.connected) {
+    const platTag = plat === "android" ? "Android" : "iOS";
+    $("device-title").textContent = `已连接 · ${state.device_name || platTag}`;
+  } else if (state.driver_missing) {
+    $("device-title").textContent = "未检测到手机（缺少 Apple 驱动）";
+  } else {
+    $("device-title").textContent = "未检测到手机";
+  }
+
+  const isAndroidSim = (state.sim_platform || plat) === "android";
   if (state.phase === "connecting") {
     dot.classList.add("retrying");
-    $("device-sub").textContent = "正在建立 iOS 开发者定位隧道…";
+    $("device-sub").textContent = isAndroidSim ? "正在建立 Android 模拟定位通道…" : "正在建立 iOS 开发者定位隧道…";
   } else if (state.phase === "retrying") {
     dot.classList.add("retrying");
-    $("device-sub").textContent = "连接中断，正在自动重连…";
+    $("device-sub").textContent = state.detail || "连接中断，正在自动重连…";
   } else if (state.phase === "sending") {
     if (state.mode === "running") {
       dot.classList.add("running");
@@ -959,14 +1246,23 @@ function updateDeviceStatus(state) {
       dot.classList.add("connected");
       $("device-sub").textContent = "模拟定位维持中 · 自动保活";
     }
+  } else if (state.status_code === "dev_mode_off" || state.status_code === "needs_trust" || state.status_code === "android_unauthorized" || state.status_code === "android_need_mock_app") {
+    dot.classList.add("retrying");
+    $("device-sub").textContent = state.hint || "请按上方提示完成首次配置";
   } else if (state.driver_missing) {
     dot.classList.add("retrying");
-    $("device-sub").textContent = "请确认已安装 Apple Devices 或 iTunes";
+    $("device-sub").textContent = state.hint || "连接 iPhone 需安装 Apple Devices 或 iTunes";
   } else if (state.connected) {
     dot.classList.add("connected");
-    $("device-sub").textContent = "USB 就绪 · 点击开始即可模拟";
+    $("device-sub").textContent = state.hint || "USB 就绪 · 点击开始即可模拟";
   } else {
-    $("device-sub").textContent = "请使用数据线连接并信任此电脑";
+    $("device-sub").textContent = state.hint || "支持 iPhone 与 Android · 插线后点击「向导」查看步骤";
+  }
+
+  renderSetupBanner(state);
+  renderDeviceSwitcher(state);
+  if ($("setup-guide-dialog")?.open) {
+    renderGuideDiagnostics(state);
   }
 }
 
@@ -1356,8 +1652,11 @@ async function init() {
     showFeedback("正在停止模拟并恢复真实定位…");
     try {
       const res = await api("/api/stop", {});
+      const isAndroid = lastDeviceState?.sim_platform === "android" || lastDeviceState?.active_platform === "android";
       showFeedback(
-        res.cleared ? "已恢复 iPhone 真实定位" : "已停止模拟；若手机定位未恢复请重启 iPhone",
+        res.cleared
+          ? (isAndroid ? "已恢复 Android 真实定位" : "已恢复 iPhone 真实定位")
+          : (isAndroid ? "已停止模拟；如位置未刷新请开关一次手机定位" : "已停止模拟；若手机定位未恢复请重启 iPhone"),
         !res.cleared
       );
       await pollState();
@@ -1371,6 +1670,52 @@ async function init() {
   $("pin-stop-btn").onclick = stopAll;
   $("run-stop-btn").onclick = stopAll;
   $("hud-stop-btn").onclick = stopAll;
+
+  // Setup Guide Modal wiring (native <dialog> + modern-web-guidance fallbacks)
+  const guideDialog = $("setup-guide-dialog");
+  $("guide-open-btn").onclick = () => openSetupGuide();
+  $("footer-guide-btn").onclick = () => openSetupGuide();
+  $("guide-close-x").onclick = () => closeTopLayer(guideDialog);
+  document.querySelectorAll("[data-guide-tab]").forEach((btn) => {
+    btn.onclick = () => {
+      setGuideTab(btn.dataset.guideTab);
+      showGuideFeedback("");
+    };
+  });
+  $("guide-ios-pair-btn").onclick = () =>
+    runHelperAction("/api/ios/pair", "正在触发 iPhone 信任弹窗，请在手机屏幕点击信任…", true);
+  $("guide-ios-reveal-btn").onclick = () =>
+    runHelperAction("/api/ios/reveal_dev_mode", "正在通过 AMFI 在 iPhone 设置中显示「开发者模式」…", true);
+  $("guide-android-setup-btn").onclick = () =>
+    runHelperAction("/api/android/setup", "正在安装并配置星图安卓定位助手…", true);
+  $("guide-android-dev-btn").onclick = () =>
+    runHelperAction("/api/android/open_dev_options", "正在手机上打开开发者选项…", true);
+  $("guide-refresh-btn").onclick = () =>
+    runHelperAction("/api/device/refresh", "正在重新检测已连接的 iPhone / Android 设备…", true);
+
+  if (guideDialog) {
+    guideDialog.addEventListener("close", () => {
+      guideDialog.returnValue = "";
+    });
+    guideDialog.addEventListener("cancel", (event) => {
+      if (!supportsTopLayerExit()) {
+        event.preventDefault();
+        closeTopLayer(guideDialog);
+      }
+    });
+    // Fallback for engines without native <dialog closedby="any">
+    if (!("closedBy" in HTMLDialogElement.prototype)) {
+      const isOutside = (e) => {
+        const r = guideDialog.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      let pressedOutside = false;
+      guideDialog.addEventListener("pointerdown", (e) => { pressedOutside = isOutside(e); });
+      guideDialog.addEventListener("pointerup", (e) => {
+        if (pressedOutside && isOutside(e)) closeTopLayer(guideDialog);
+      });
+    }
+  }
 
   setInterval(pollState, 900);
 }

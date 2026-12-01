@@ -1,4 +1,4 @@
-"""Manage iPhone location & running simulation through a persistent pymobiledevice3 worker."""
+"""Unified cross-platform location & running simulation controller for iOS and Android."""
 
 from __future__ import annotations
 
@@ -11,18 +11,28 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
+from android_worker import (
+    clear_cmd_location_once,
+    open_android_dev_options,
+    probe_android_devices,
+    setup_android_device,
+)
 from routing import RouteTrack, RunSnapshot, RunnerPhysics
 
 APP_DIR = Path(__file__).resolve().parent
-WORKER_SCRIPT = APP_DIR / "ios_worker.py"
+IOS_WORKER_SCRIPT = APP_DIR / "ios_worker.py"
+ANDROID_WORKER_SCRIPT = APP_DIR / "android_worker.py"
+# Keep legacy name exported
+WORKER_SCRIPT = IOS_WORKER_SCRIPT
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
-def _subprocess_kwargs() -> dict:
+def _subprocess_kwargs() -> dict[str, Any]:
     return {"creationflags": _CREATE_NO_WINDOW} if sys.platform == "win32" else {}
 
 
@@ -78,61 +88,218 @@ ENV_PYTHON = _resolve_env_python()
 TOOL = _resolve_tool()
 
 
-def probe_device_detail() -> tuple[bool, str, bool]:
-    """Return (connected, device_name, driver_missing) across Linux and Windows."""
+def _run_ios_helper(flag: str, serial: str | None = None, timeout: float = 30.0) -> dict[str, Any]:
+    """Execute one-shot iOS helper command in-process (when pymobiledevice3 present) or via env python."""
+    try:
+        import ios_worker as _iw
+
+        if flag == "--probe-once":
+            return asyncio.run(_iw.probe_usbmux_device())
+        if flag == "--pair-ios":
+            return asyncio.run(_iw.pair_ios_device(serial))
+        if flag == "--reveal-dev-mode":
+            return asyncio.run(_iw.reveal_ios_developer_mode(serial))
+    except ImportError:
+        pass
+    except Exception as exc:
+        return {"ok": False, "message": str(exc)}
+
+    cmd: list[str]
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable, "--ios-worker", flag]
+    else:
+        env_python = _resolve_env_python()
+        if env_python is None or not IOS_WORKER_SCRIPT.is_file():
+            return {"ok": False, "message": "未找到 pymobiledevice3 运行环境，请确认已安装依赖"}
+        cmd = [str(env_python), str(IOS_WORKER_SCRIPT), flag]
+    if serial:
+        cmd.append(f"--serial={serial}")
+
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            **_subprocess_kwargs(),
+        )
+        lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+        if lines:
+            return json.loads(lines[-1])
+        err = res.stderr.strip() or "iOS 助手无返回结果"
+        return {"ok": False, "message": err}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "message": "操作超时，请确认 iPhone 已解锁并连接数据线后重试"}
+    except Exception as exc:
+        return {"ok": False, "message": str(exc)}
+
+
+def probe_ios_device() -> dict[str, Any]:
+    """Probe connected iPhone with full pairing and Developer Mode diagnostics."""
+    empty: dict[str, Any] = {
+        "connected": False,
+        "platform": "ios",
+        "serial": "",
+        "name": "",
+        "ios_version": "",
+        "driver_missing": False,
+        "paired": False,
+        "needs_trust": False,
+        "has_dev_mode": False,
+        "dev_mode_enabled": None,
+        "status_code": "disconnected",
+        "hint": "请用数据线连接 iPhone 并解锁屏幕",
+    }
+
+    # On Linux with idevice_id, check quickly first to avoid spawning worker python when no iPhone is plugged in
     idevice_id = shutil.which("idevice_id")
-    if idevice_id:
+    if idevice_id and not getattr(sys, "frozen", False):
         try:
             result = subprocess.run(
-                [idevice_id, "-l"], capture_output=True, text=True, timeout=4, **_subprocess_kwargs(),
+                [idevice_id, "-l"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                **_subprocess_kwargs(),
             )
             udids = [line.strip() for line in result.stdout.splitlines() if line.strip()]
             if not udids:
-                return False, "", False
-            name = ""
+                return empty
+            # An iPhone IS attached — get rich Developer Mode status via ios_worker if available
+            rich = _run_ios_helper("--probe-once", timeout=7.0)
+            if isinstance(rich, dict) and rich.get("connected"):
+                return rich
+            # Fallback to ideviceinfo
+            udid = udids[0]
+            name = "iPhone"
+            ios_ver = ""
             ideviceinfo = shutil.which("ideviceinfo")
             if ideviceinfo:
                 try:
-                    info = subprocess.run(
-                        [ideviceinfo, "-u", udids[0], "-k", "DeviceName"],
+                    n = subprocess.run(
+                        [ideviceinfo, "-u", udid, "-k", "DeviceName"],
                         capture_output=True, text=True, timeout=3, **_subprocess_kwargs(),
                     )
-                    name = info.stdout.strip()
+                    if n.stdout.strip():
+                        name = n.stdout.strip()
+                    v = subprocess.run(
+                        [ideviceinfo, "-u", udid, "-k", "ProductVersion"],
+                        capture_output=True, text=True, timeout=3, **_subprocess_kwargs(),
+                    )
+                    ios_ver = v.stdout.strip()
                 except (OSError, subprocess.TimeoutExpired):
                     pass
-            return True, name or "iPhone", False
+            return {
+                **empty,
+                "connected": True,
+                "serial": udid,
+                "name": name,
+                "ios_version": ios_ver,
+                "paired": True,
+                "status_code": "ready",
+                "hint": f"{'iOS ' + ios_ver + ' · ' if ios_ver else ''}USB 就绪 · 点击开始即可模拟",
+            }
         except (OSError, subprocess.TimeoutExpired):
-            return False, "", False
+            return empty
 
-    # Pure-Python usbmux probe (Windows & environments without libimobiledevice CLI tools)
-    try:
-        from ios_worker import probe_usbmux_device
+    rich = _run_ios_helper("--probe-once", timeout=6.0)
+    if isinstance(rich, dict) and "connected" in rich:
+        return rich
+    return empty
 
-        info = asyncio.run(probe_usbmux_device())
-        return bool(info.get("connected")), str(info.get("name", "")), bool(info.get("driver_missing"))
-    except ImportError:
-        pass
-    except Exception:
-        return False, "", False
 
-    env_python = _resolve_env_python()
-    if env_python is not None and WORKER_SCRIPT.is_file():
+def probe_devices(preferred_platform: str = "auto", preferred_serial: str = "") -> dict[str, Any]:
+    """Probe both iOS (usbmux) and Android (ADB) devices in parallel and pick the active device."""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_ios = pool.submit(probe_ios_device)
+        f_and = pool.submit(probe_android_devices)
         try:
-            res = subprocess.run(
-                [str(env_python), str(WORKER_SCRIPT), "--probe-once"],
-                capture_output=True, text=True, timeout=6, **_subprocess_kwargs(),
-            )
-            line = res.stdout.strip().splitlines()[-1] if res.stdout.strip() else ""
-            if line:
-                info = json.loads(line)
-                return bool(info.get("connected")), str(info.get("name", "")), bool(info.get("driver_missing"))
+            ios_info = f_ios.result(timeout=8.0)
         except Exception:
-            pass
-    return False, "", False
+            ios_info = {"connected": False, "driver_missing": False}
+        try:
+            and_info = f_and.result(timeout=8.0)
+        except Exception:
+            and_info = {"adb_available": False, "helper_apk_available": False, "devices": []}
+
+    devices: list[dict[str, Any]] = []
+    if ios_info.get("connected"):
+        devices.append(ios_info)
+    for dev in and_info.get("devices", []):
+        if isinstance(dev, dict) and dev.get("connected"):
+            devices.append(dev)
+
+    active: dict[str, Any] | None = None
+    if preferred_serial:
+        for d in devices:
+            if d.get("serial") == preferred_serial:
+                active = d
+                break
+    if active is None and preferred_platform in ("ios", "android"):
+        for d in devices:
+            if d.get("platform") == preferred_platform:
+                active = d
+                break
+    if active is None and devices:
+        for d in devices:
+            if d.get("status_code") == "ready":
+                active = d
+                break
+        if active is None:
+            active = devices[0]
+
+    ios_driver_missing = bool(ios_info.get("driver_missing"))
+    adb_available = bool(and_info.get("adb_available"))
+    helper_apk_available = bool(and_info.get("helper_apk_available"))
+
+    if active is not None:
+        status_code = str(active.get("status_code") or "ready")
+        hint = str(active.get("hint") or "USB 就绪 · 点击开始即可模拟")
+        device_name = str(active.get("name") or ("iPhone" if active.get("platform") == "ios" else "Android 手机"))
+        active_platform = str(active.get("platform") or "ios")
+    else:
+        active_platform = "none"
+        device_name = ""
+        if ios_driver_missing:
+            status_code = "driver_missing"
+            hint = "连接 iPhone 需安装 Apple Devices / iTunes；安卓开启 USB 调试即可直连"
+        else:
+            status_code = "disconnected"
+            hint = "支持 iPhone 与 Android：请用数据线连接手机（新用户可点「连接向导」）"
+
+    return {
+        "connected": active is not None,
+        "active_platform": active_platform,
+        "active_device": active,
+        "devices": devices,
+        "device_name": device_name,
+        "driver_missing": ios_driver_missing and active is None,
+        "ios_driver_missing": ios_driver_missing,
+        "adb_available": adb_available,
+        "helper_apk_available": helper_apk_available,
+        "status_code": status_code,
+        "hint": hint,
+    }
+
+
+def pair_ios_device(serial: str | None = None) -> dict[str, Any]:
+    return _run_ios_helper("--pair-ios", serial=serial, timeout=30.0)
+
+
+def reveal_ios_developer_mode(serial: str | None = None) -> dict[str, Any]:
+    return _run_ios_helper("--reveal-dev-mode", serial=serial, timeout=28.0)
+
+
+def probe_device_detail() -> tuple[bool, str, bool]:
+    """Legacy tuple wrapper returning (connected, device_name, driver_missing)."""
+    info = probe_devices()
+    return bool(info["connected"]), str(info["device_name"]), bool(info["driver_missing"])
 
 
 def probe_device() -> tuple[bool, str]:
-    """Return (connected, device_name) for the first attached USB iPhone."""
+    """Return (connected, device_name) for the active attached USB phone."""
     connected, name, _ = probe_device_detail()
     return connected, name
 
@@ -143,7 +310,7 @@ def device_connected() -> bool:
 
 
 class LocationSimulation:
-    """Controls static location pinning and live simulated running on iOS 17+."""
+    """Controls static location pinning and live simulated running on iOS and Android."""
 
     def __init__(
         self,
@@ -153,6 +320,13 @@ class LocationSimulation:
         self.phase = "idle"  # "idle" | "connecting" | "sending" | "retrying"
         self.mode = "idle"   # "idle" | "static" | "running"
         self.last_detail = ""
+        self.last_error_code = ""
+        self.active_platform = "ios"  # "ios" | "android"
+        self.target_platform = "auto"  # "auto" | "ios" | "android"
+        self.target_serial = ""
+        self._active_serial = ""
+        self._worker_platform = ""
+
         self.on_state_change = on_state_change
         self.on_run_tick = on_run_tick
 
@@ -176,41 +350,89 @@ class LocationSimulation:
         runner = self._runner
         return runner.current if runner is not None else None
 
+    def set_target(self, platform: str = "auto", serial: str = "") -> None:
+        if platform in ("auto", "ios", "android"):
+            self.target_platform = platform
+        self.target_serial = str(serial or "")
+
     def _notify_state(self) -> None:
         cb = self.on_state_change
         if cb is not None:
             cb()
 
-    def _worker_cmd(self) -> list[str]:
+    def _resolve_active_target(self) -> tuple[str, str]:
+        """Decide whether to route commands to iOS or Android."""
+        if self.target_platform in ("ios", "android"):
+            return self.target_platform, self.target_serial
+        info = probe_devices(self.target_platform, self.target_serial)
+        dev = info.get("active_device")
+        if isinstance(dev, dict) and dev.get("platform") in ("ios", "android"):
+            return str(dev["platform"]), str(dev.get("serial") or "")
+        return "ios", ""
+
+    def _worker_cmd(self, platform: str) -> list[str]:
+        if platform == "android":
+            if getattr(sys, "frozen", False):
+                return [sys.executable, "--android-worker"]
+            if not ANDROID_WORKER_SCRIPT.is_file():
+                raise RuntimeError("找不到安卓定位引擎（android_worker.py）")
+            return [sys.executable, str(ANDROID_WORKER_SCRIPT)]
+
+        # iOS
         if getattr(sys, "frozen", False):
             return [sys.executable, "--ios-worker"]
         env_python = _resolve_env_python()
-        if env_python is None or not env_python.is_file() or not WORKER_SCRIPT.is_file():
+        if env_python is None or not env_python.is_file() or not IOS_WORKER_SCRIPT.is_file():
             raise RuntimeError("找不到 iPhone 定位运行环境（请安装 pymobiledevice3）")
-        return [str(env_python), str(WORKER_SCRIPT)]
+        return [str(env_python), str(IOS_WORKER_SCRIPT)]
 
-    def _ensure_worker(self) -> subprocess.Popen[str]:
-        cmd = self._worker_cmd()
+    def _stop_worker_proc(self) -> None:
         with self._lock:
-            if self._proc is not None and self._proc.poll() is None:
+            proc = self._proc
+            self._proc = None
+            self._worker_platform = ""
+        if proc is not None and proc.poll() is None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.write('{"cmd":"quit"}\n')
+                    proc.stdin.flush()
+                proc.wait(timeout=2.0)
+            except Exception:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.2)
+                except Exception:
+                    proc.kill()
+
+    def _ensure_worker(self, platform: str) -> subprocess.Popen[str]:
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None and self._worker_platform == platform:
                 return self._proc
+        if self._proc is not None:
+            self._stop_worker_proc()
+
+        cmd = self._worker_cmd(platform)
+        with self._lock:
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1,
                 **_subprocess_kwargs(),
             )
             self._proc = proc
+            self._worker_platform = platform
             self._reader_thread = threading.Thread(
-                target=self._read_worker, args=(proc,), daemon=True, name="ios-worker-events"
+                target=self._read_worker, args=(proc, platform), daemon=True, name=f"{platform}-worker-events"
             )
             self._reader_thread.start()
             return proc
 
-    def _read_worker(self, proc: subprocess.Popen[str]) -> None:
+    def _read_worker(self, proc: subprocess.Popen[str], platform: str) -> None:
         assert proc.stdout is not None
         for raw in proc.stdout:
             line = raw.strip()
@@ -224,26 +446,30 @@ class LocationSimulation:
             if event == "phase":
                 phase = msg.get("phase", "idle")
                 detail = msg.get("detail", "")
-                if self.mode != "idle":
+                err_code = msg.get("error_code", "")
+                if self.mode != "idle" and self.active_platform == platform:
                     self.phase = phase
                     self.last_detail = detail
+                    self.last_error_code = err_code
                     self._notify_state()
             elif event == "sent":
-                if self.mode != "idle":
+                if self.mode != "idle" and self.active_platform == platform:
                     self.phase = "sending"
                     self.last_detail = ""
+                    self.last_error_code = ""
                     self._first_sent_event.set()
                     self._notify_state()
             elif event == "cleared":
                 self._clear_ok = bool(msg.get("ok"))
                 self.last_detail = msg.get("detail", "")
                 self._clear_event.set()
-        if not self._closed and self.mode != "idle":
+        if not self._closed and self.mode != "idle" and self.active_platform == platform and self._proc is proc:
             self.phase = "retrying"
             self._notify_state()
 
-    def _send_cmd(self, payload: dict) -> None:
-        proc = self._ensure_worker()
+    def _send_cmd(self, payload: dict[str, Any], platform: str | None = None) -> None:
+        plat = platform or self.active_platform
+        proc = self._ensure_worker(plat)
         if proc.stdin is None:
             raise RuntimeError("定位通道不可用")
         try:
@@ -252,7 +478,8 @@ class LocationSimulation:
         except OSError:
             with self._lock:
                 self._proc = None
-            proc = self._ensure_worker()
+                self._worker_platform = ""
+            proc = self._ensure_worker(plat)
             assert proc.stdin is not None
             proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
             proc.stdin.flush()
@@ -271,12 +498,25 @@ class LocationSimulation:
             raise ValueError("坐标超出范围")
         self._stop_runner_thread()
         self._write_static_gpx(latitude, longitude)
-        was_sending = self.phase == "sending" and self.mode != "idle"
+
+        platform, serial = self._resolve_active_target()
+        same_channel = (
+            self.phase == "sending"
+            and self.mode != "idle"
+            and self.active_platform == platform
+            and (not serial or serial == self._active_serial)
+        )
+        self.active_platform = platform
+        self._active_serial = serial
         self.mode = "static"
-        self.phase = "sending" if was_sending else "connecting"
+        self.phase = "sending" if same_channel else "connecting"
         self.last_detail = ""
+        self.last_error_code = ""
         self._notify_state()
-        self._send_cmd({"cmd": "set", "lat": float(latitude), "lon": float(longitude)})
+        self._send_cmd(
+            {"cmd": "set", "lat": float(latitude), "lon": float(longitude), "speed": 0.0, "bearing": 0.0, "serial": serial},
+            platform=platform,
+        )
 
     def _write_static_gpx(self, latitude: float, longitude: float) -> None:
         route = (
@@ -307,6 +547,17 @@ class LocationSimulation:
         if not track.valid_for_run:
             raise ValueError("请先绘制或生成至少包含 2 个有效点的跑步路线")
         self._stop_runner_thread()
+
+        platform, serial = self._resolve_active_target()
+        same_channel = (
+            self.phase == "sending"
+            and self.mode != "idle"
+            and self.active_platform == platform
+            and (not serial or serial == self._active_serial)
+        )
+        self.active_platform = platform
+        self._active_serial = serial
+
         runner = RunnerPhysics(
             track=track,
             speed_kmh=speed_kmh,
@@ -315,28 +566,38 @@ class LocationSimulation:
         )
         self._runner = runner
         self._run_cancel.clear()
-        was_sending = self.phase == "sending" and self.mode != "idle"
-        if not was_sending:
+        if not same_channel:
             self._first_sent_event.clear()
         else:
             self._first_sent_event.set()
         self.mode = "running"
-        self.phase = "sending" if was_sending else "connecting"
+        self.phase = "sending" if same_channel else "connecting"
         self.last_detail = ""
+        self.last_error_code = ""
         self._notify_state()
 
         snap = runner.current
-        self._send_cmd({"cmd": "set", "lat": snap.lat, "lon": snap.lon})
+        self._send_cmd(
+            {
+                "cmd": "set",
+                "lat": snap.lat,
+                "lon": snap.lon,
+                "speed": snap.speed_kmh / 3.6,
+                "bearing": snap.bearing_deg,
+                "serial": serial,
+            },
+            platform=platform,
+        )
         if self.on_run_tick is not None:
             self.on_run_tick(snap)
 
         self._run_thread = threading.Thread(
-            target=self._run_loop, args=(runner,), daemon=True, name="runner-sim-loop"
+            target=self._run_loop, args=(runner, platform, serial), daemon=True, name="runner-sim-loop"
         )
         self._run_thread.start()
         return snap
 
-    def _run_loop(self, runner: RunnerPhysics) -> None:
+    def _run_loop(self, runner: RunnerPhysics, platform: str, serial: str) -> None:
         self._first_sent_event.wait(timeout=12.0)
         last_time = time.monotonic()
         while not self._run_cancel.wait(1.0):
@@ -347,7 +608,17 @@ class LocationSimulation:
                 continue
             snap = runner.step(dt)
             try:
-                self._send_cmd({"cmd": "set", "lat": snap.lat, "lon": snap.lon})
+                self._send_cmd(
+                    {
+                        "cmd": "set",
+                        "lat": snap.lat,
+                        "lon": snap.lon,
+                        "speed": 0.0 if snap.state != "running" else (snap.speed_kmh / 3.6),
+                        "bearing": snap.bearing_deg,
+                        "serial": serial,
+                    },
+                    platform=platform,
+                )
             except OSError:
                 pass
             if self.on_run_tick is not None:
@@ -386,27 +657,37 @@ class LocationSimulation:
     def restore(self) -> bool:
         """Stop simulation and restore the device's real GPS location."""
         self._stop_runner_thread()
+        platform = self._worker_platform or self.active_platform
+        serial = self._active_serial
         self.mode = "idle"
         self.phase = "idle"
         self.last_detail = ""
+        self.last_error_code = ""
         self._notify_state()
 
         self._clear_event.clear()
         self._clear_ok = False
         try:
-            self._send_cmd({"cmd": "clear"})
-            if self._clear_event.wait(timeout=14.0):
-                return self._clear_ok
+            if self._proc is not None and self._proc.poll() is None:
+                self._send_cmd({"cmd": "clear", "serial": serial}, platform=platform)
+                if self._clear_event.wait(timeout=14.0):
+                    return self._clear_ok
         except Exception:
             pass
 
-        # Fallback one-shot clear if persistent worker timed out.
+        if platform == "android":
+            try:
+                return clear_cmd_location_once(serial or None)
+            except Exception:
+                return False
+
+        # iOS fallback one-shot clear if persistent worker wasn't running or timed out.
         if getattr(sys, "frozen", False):
             try:
-                result = subprocess.run(
-                    [sys.executable, "--ios-worker", "--clear-once"],
-                    capture_output=True, timeout=14, **_subprocess_kwargs(),
-                )
+                cmd = [sys.executable, "--ios-worker", "--clear-once"]
+                if serial:
+                    cmd.append(f"--serial={serial}")
+                result = subprocess.run(cmd, capture_output=True, timeout=14, **_subprocess_kwargs())
                 return result.returncode == 0
             except (OSError, subprocess.TimeoutExpired):
                 return False
@@ -416,7 +697,9 @@ class LocationSimulation:
             try:
                 result = subprocess.run(
                     [str(tool), "developer", "dvt", "simulate-location", "clear", "--userspace"],
-                    capture_output=True, timeout=14, **_subprocess_kwargs(),
+                    capture_output=True,
+                    timeout=14,
+                    **_subprocess_kwargs(),
                 )
                 return result.returncode == 0
             except (OSError, subprocess.TimeoutExpired):
@@ -426,19 +709,21 @@ class LocationSimulation:
     def shutdown(self) -> None:
         self._closed = True
         self._stop_runner_thread()
-        with self._lock:
-            proc = self._proc
-        if proc is not None and proc.poll() is None:
-            try:
-                if proc.stdin is not None:
-                    proc.stdin.write('{"cmd":"quit"}\n')
-                    proc.stdin.flush()
-                proc.wait(timeout=2.5)
-            except Exception:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=1.5)
-                except Exception:
-                    proc.kill()
-        with self._lock:
-            self._proc = None
+        self._stop_worker_proc()
+
+
+__all__ = [
+    "APP_DIR",
+    "ENV_PYTHON",
+    "TOOL",
+    "WORKER_SCRIPT",
+    "LocationSimulation",
+    "device_connected",
+    "open_android_dev_options",
+    "pair_ios_device",
+    "probe_device",
+    "probe_device_detail",
+    "probe_devices",
+    "reveal_ios_developer_mode",
+    "setup_android_device",
+]

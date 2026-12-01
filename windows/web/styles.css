@@ -780,9 +780,35 @@
     }
   }
 
-  /* Device Footer */
+  /* Device Switcher & Footer */
+  .device-switcher {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    padding: 8px 14px 4px;
+    border-top: 1px solid var(--divider);
+    background-color: var(--footer-bg);
+  }
+
+  .dev-chip {
+    border: 1px solid var(--card-border);
+    background-color: var(--surface-muted);
+    color: var(--text-secondary);
+    border-radius: 999px;
+    padding: 3px 9px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+
+    &.active {
+      background-color: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent);
+    }
+  }
+
   .device-footer {
-    padding: 12px 16px;
+    padding: 11px 14px 12px 16px;
     border-top: 1px solid var(--divider);
     background-color: var(--footer-bg);
     border-bottom-left-radius: 22px;
@@ -790,6 +816,279 @@
     display: flex;
     align-items: center;
     gap: 10px;
+  }
+
+  .footer-guide-btn {
+    padding: 4px 10px;
+    min-height: 26px;
+    font-size: 11px;
+    flex-shrink: 0;
+  }
+
+  .guide-pill-btn {
+    gap: 5px;
+    padding-inline: 11px;
+  }
+
+  /* Contextual Inline Onboarding Card */
+  .setup-banner {
+    background-color: var(--warn-bg);
+    border: 1px solid var(--warn-border);
+    border-radius: 14px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .setup-banner-title {
+    font-size: 13px;
+    font-weight: 800;
+    color: var(--warn-text);
+  }
+
+  .setup-banner-desc {
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--text-primary);
+  }
+
+  .setup-banner-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 2px;
+  }
+
+  .setup-banner .cta-primary.compact-cta {
+    padding: 6px 11px;
+    font-size: 12px;
+    border-radius: 10px;
+    box-shadow: none;
+  }
+
+  /* Native Top-Layer Modal Setup Guide (modern-web-guidance compliant) */
+  dialog.guide-dialog {
+    padding: 0;
+    border: 1px solid var(--dock-border);
+    border-radius: 22px;
+    background-color: var(--dock-bg);
+    backdrop-filter: blur(24px) saturate(1.45);
+    color: var(--text-primary);
+    box-shadow: var(--shadow-lg);
+    inline-size: min(600px, calc(100vw - 32px));
+    max-block-size: min(84vh, 720px);
+    margin: auto;
+    overflow: hidden;
+    opacity: 0;
+    transition-property: opacity, transform, display, overlay;
+    transition-duration: 0.22s;
+    transition-timing-function: ease-out;
+    transition-behavior: allow-discrete;
+
+    @media (prefers-reduced-motion: no-preference) {
+      transform: scale(0.95) translateY(8px);
+    }
+  }
+
+  dialog.guide-dialog:modal {
+    overscroll-behavior: contain;
+  }
+
+  dialog.guide-dialog[open] {
+    display: flex;
+    flex-direction: column;
+  }
+
+  dialog.guide-dialog[open]:where(:not([data-closing])) {
+    opacity: 1;
+
+    @starting-style {
+      opacity: 0;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      transform: scale(1) translateY(0);
+
+      @starting-style {
+        transform: scale(0.95) translateY(8px);
+      }
+    }
+  }
+
+  dialog.guide-dialog::backdrop {
+    background-color: rgba(5, 10, 18, 0);
+    backdrop-filter: blur(0px);
+    overflow: hidden;
+    overscroll-behavior: contain;
+    transition-property: background-color, backdrop-filter, display, overlay;
+    transition-duration: 0.22s;
+    transition-timing-function: ease-out;
+    transition-behavior: allow-discrete;
+  }
+
+  dialog.guide-dialog[open]:where(:not([data-closing]))::backdrop {
+    background-color: rgba(5, 10, 18, 0.56);
+    backdrop-filter: blur(4px);
+
+    @starting-style {
+      background-color: rgba(5, 10, 18, 0);
+      backdrop-filter: blur(0px);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    dialog.guide-dialog,
+    dialog.guide-dialog::backdrop {
+      transition-duration: 0.1s;
+    }
+  }
+
+  .guide-shell {
+    display: flex;
+    flex-direction: column;
+    max-block-size: min(84vh, 720px);
+    padding: 18px 20px 16px;
+    gap: 12px;
+  }
+
+  .guide-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .guide-title {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 800;
+  }
+
+  .guide-subtitle {
+    margin: 3px 0 0;
+  }
+
+  .guide-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding-inline-end: 2px;
+    scrollbar-width: thin;
+  }
+
+  .status-pill-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 12px;
+  }
+
+  .diag-pill {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--card-border);
+    background-color: var(--surface-muted);
+    color: var(--text-secondary);
+
+    &.ok {
+      background-color: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent);
+    }
+
+    &.warn {
+      background-color: var(--warn-bg);
+      border-color: var(--warn-border);
+      color: var(--warn-text);
+    }
+  }
+
+  .step-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+
+  .step-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 11px;
+    background-color: var(--card-bg);
+    border: 1px solid var(--card-border);
+    border-radius: 14px;
+    padding: 11px 12px;
+
+    &.highlight-step {
+      border-color: var(--accent-border);
+      background-color: var(--accent-soft);
+    }
+  }
+
+  .step-num {
+    inline-size: 23px;
+    block-size: 23px;
+    border-radius: 50%;
+    background-color: var(--accent-solid);
+    color: #ffffff;
+    font-size: 12px;
+    font-weight: 800;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+
+  .step-content {
+    flex: 1;
+    min-width: 0;
+
+    & strong {
+      display: block;
+      font-size: 13px;
+      font-weight: 700;
+      margin-bottom: 3px;
+    }
+
+    & p {
+      margin: 0;
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--text-secondary);
+    }
+  }
+
+  .step-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 8px;
+  }
+
+  .compact-cta {
+    padding: 7px 13px;
+    font-size: 12px;
+    border-radius: 10px;
+  }
+
+  .compact-close {
+    padding: 7px 16px;
+    font-size: 13px;
+    border-radius: 10px;
+  }
+
+  .guide-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--divider);
   }
 
   .status-dot {

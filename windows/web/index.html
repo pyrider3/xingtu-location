@@ -38,6 +38,10 @@
         <button class="hud-map-btn" type="button" data-map-style="satellite" aria-pressed="false">卫星</button>
       </div>
       <div class="floating-pill util-pill">
+        <button id="guide-open-btn" class="hud-map-btn guide-pill-btn" type="button" title="新手连接向导（iPhone 开发者模式 / 安卓设置）">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.6 2.6 0 0 1 5 .8c0 1.7-2.5 2.1-2.5 3.7"/><circle cx="12" cy="17.2" r="0.8" fill="currentColor" stroke="none"/></svg>
+          <span>连接向导</span>
+        </button>
         <button id="theme-toggle-btn" class="hud-map-btn" type="button" title="切换深色/浅色界面" aria-label="切换深色或浅色界面">
           <svg class="icon icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
           <svg class="icon icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11Z"/></svg>
@@ -86,9 +90,9 @@
           <img class="brand-logo" src="/icon.svg" alt="" width="32" height="32">
           <div class="brand-text">
             <div class="brand-title">星图定位</div>
-            <div class="muted-note">iOS 位置模拟与跑步轨迹工作室</div>
+            <div class="muted-note">iOS &amp; Android 位置模拟与跑步工作室</div>
           </div>
-          <span class="brand-badge">WIN</span>
+          <span id="platform-badge" class="brand-badge">双端</span>
         </div>
 
         <div class="segmented mode-switch" role="tablist" aria-label="功能模式">
@@ -104,6 +108,15 @@
       </header>
 
       <div class="dock-scroll">
+        <!-- Contextual Setup Assistant Banner (auto-appears when user action is required) -->
+        <div id="setup-action-card" class="setup-banner" hidden>
+          <div class="setup-banner-head">
+            <span id="setup-action-title" class="setup-banner-title"></span>
+          </div>
+          <div id="setup-action-desc" class="setup-banner-desc"></div>
+          <div id="setup-action-btns" class="setup-banner-actions"></div>
+        </div>
+
         <!-- Search Pill -->
         <form id="search-form" class="search-pill">
           <svg class="icon search-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
@@ -297,17 +310,140 @@
         </div>
       </div>
 
+      <!-- Multi-device switcher (visible only when 2+ devices are attached) -->
+      <div id="device-switcher" class="device-switcher" hidden></div>
+
       <!-- Bottom Device Footer -->
       <footer class="device-footer">
         <span id="status-dot" class="status-dot" aria-hidden="true"></span>
         <div class="device-text">
-          <div id="device-title" class="place-title">正在检测 iPhone…</div>
-          <div id="device-sub" class="muted-note">请用数据线连接并信任此电脑</div>
+          <div id="device-title" class="place-title">正在检测手机…</div>
+          <div id="device-sub" class="muted-note">支持 iPhone 与 Android USB 连接</div>
         </div>
-        <svg class="icon device-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M10.5 5.5h3"/><circle cx="12" cy="18.2" r="0.8" fill="currentColor" stroke="none"/></svg>
+        <button id="footer-guide-btn" class="chip-btn footer-guide-btn" type="button" title="打开新手连接向导">向导</button>
       </footer>
     </aside>
   </div>
+
+  <!-- Native Modal Setup Guide Dialog (modern-web-guidance: native <dialog>, closedby="any", level-1 heading) -->
+  <dialog id="setup-guide-dialog" class="guide-dialog" closedby="any" aria-labelledby="guide-dialog-title">
+    <div class="guide-shell">
+      <header class="guide-header">
+        <div>
+          <h1 id="guide-dialog-title" class="guide-title">手机连接与新手向导</h1>
+          <p class="muted-note guide-subtitle">首次使用只需按以下步骤配置一次，后续插线即用</p>
+        </div>
+        <button id="guide-close-x" class="icon-btn" type="button" aria-label="关闭连接向导" autofocus>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </header>
+
+      <div class="segmented guide-tabs" role="tablist" aria-label="手机系统选择">
+        <button id="guide-tab-ios" class="seg-btn active" type="button" role="tab" aria-selected="true" data-guide-tab="ios">iPhone (iOS)</button>
+        <button id="guide-tab-android" class="seg-btn" type="button" role="tab" aria-selected="false" data-guide-tab="android">Android (安卓)</button>
+      </div>
+
+      <div id="guide-feedback" class="feedback-banner" role="status" hidden></div>
+
+      <div class="guide-body">
+        <!-- iOS Guide Panel -->
+        <section id="guide-panel-ios" class="guide-panel" aria-labelledby="guide-tab-ios">
+          <div id="ios-status-pills" class="status-pill-row"></div>
+
+          <ol class="step-list">
+            <li class="step-item">
+              <span class="step-num">1</span>
+              <div class="step-content">
+                <strong>安装 Apple USB 驱动并连接数据线</strong>
+                <p>Windows 电脑请先在 Microsoft Store 安装 <b>Apple Devices</b>（或安装 <b>iTunes</b>）。用支持数据传输的数据线将 iPhone 连接到电脑。</p>
+              </div>
+            </li>
+            <li class="step-item">
+              <span class="step-num">2</span>
+              <div class="step-content">
+                <strong>解锁 iPhone 并点击「信任此电脑」</strong>
+                <p>解锁手机屏幕，在弹窗中选择 <b>信任</b> 并输入锁屏密码。如果手机未弹出提示，可点击下方按钮主动触发。</p>
+                <div class="step-actions">
+                  <button id="guide-ios-pair-btn" class="chip-btn" type="button">触发「信任此电脑」弹窗</button>
+                </div>
+              </div>
+            </li>
+            <li class="step-item highlight-step">
+              <span class="step-num">3</span>
+              <div class="step-content">
+                <strong>一键显示隐藏的「开发者模式」入口（iOS 16+ 必做）</strong>
+                <p>新买的或从未连接过开发工具的 iPhone，系统设置里<b>默认找不到「开发者模式」开关</b>。先点下方按钮，软件会立即让该选项出现在手机设置中：</p>
+                <div class="step-actions">
+                  <button id="guide-ios-reveal-btn" class="cta-primary compact-cta" type="button">一键在 iPhone 上显示开发者模式</button>
+                </div>
+              </div>
+            </li>
+            <li class="step-item">
+              <span class="step-num">4</span>
+              <div class="step-content">
+                <strong>在 iPhone 上打开「开发者模式」并重启</strong>
+                <p>打开手机 <b>设置 → 隐私与安全性 → 滑到最底部 → 开发者模式</b>，打开开关，按提示点击 <b>重新启动</b>。</p>
+              </div>
+            </li>
+            <li class="step-item">
+              <span class="step-num">5</span>
+              <div class="step-content">
+                <strong>重启后确认开启</strong>
+                <p>手机重启并解锁后，屏幕会弹窗询问是否打开开发者模式，点击 <b>打开</b> 并输入锁屏密码。回到本软件看到绿灯「已连接」即可开始使用！</p>
+              </div>
+            </li>
+          </ol>
+        </section>
+
+        <!-- Android Guide Panel -->
+        <section id="guide-panel-android" class="guide-panel" hidden aria-labelledby="guide-tab-android">
+          <div id="android-status-pills" class="status-pill-row"></div>
+
+          <ol class="step-list">
+            <li class="step-item">
+              <span class="step-num">1</span>
+              <div class="step-content">
+                <strong>开启手机「开发者选项」</strong>
+                <p>打开手机 <b>设置 → 关于手机 → 连续点击「版本号 / MIUI / HyperOS / 系统版本」7 次</b>，直到提示“您已处于开发者模式”。</p>
+              </div>
+            </li>
+            <li class="step-item">
+              <span class="step-num">2</span>
+              <div class="step-content">
+                <strong>打开「USB 调试」</strong>
+                <p>返回 <b>设置 → 系统 / 更多设置 → 开发者选项</b>，开启 <b>USB 调试</b>。小米 / 红米手机建议同时开启 <b>USB 调试（安全设置）</b> 与 <b>USB 安装</b>。</p>
+              </div>
+            </li>
+            <li class="step-item">
+              <span class="step-num">3</span>
+              <div class="step-content">
+                <strong>插线连接并点击「允许 USB 调试」</strong>
+                <p>用数据线连接电脑（USB 模式选「文件传输」），在手机弹窗勾选 <b>一律允许此计算机进行调试</b> 并点击 <b>允许</b>。</p>
+              </div>
+            </li>
+            <li class="step-item highlight-step">
+              <span class="step-num">4</span>
+              <div class="step-content">
+                <strong>配置模拟位置权限（一键完成）</strong>
+                <p>Android 12+ 原生系统支持免安装直连；小米 / 华为 / OPPO / vivo / 旧版安卓推荐点击下方按钮自动安装 <b>星图定位助手</b>（支持实时配速、方向与基站位置同步）。若系统要求手动选择，会在手机自动打开开发者选项，在 <b>选择模拟位置信息应用</b> 中选中 <b>星图定位助手</b> 即可。</p>
+                <div class="step-actions">
+                  <button id="guide-android-setup-btn" class="cta-primary compact-cta" type="button">一键安装并配置星图定位助手</button>
+                  <button id="guide-android-dev-btn" class="chip-btn" type="button">在手机打开开发者选项</button>
+                </div>
+              </div>
+            </li>
+          </ol>
+        </section>
+      </div>
+
+      <footer class="guide-footer">
+        <button id="guide-refresh-btn" class="chip-btn" type="button">重新检测设备状态</button>
+        <form method="dialog">
+          <button class="cta-tonal compact-close" type="submit" value="close">我知道了</button>
+        </form>
+      </footer>
+    </div>
+  </dialog>
 
   <script src="/app.js"></script>
 </body>

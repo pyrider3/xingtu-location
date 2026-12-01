@@ -1,10 +1,14 @@
 # 星图定位
 
-跨平台（Linux / Windows）桌面端 iPhone 模拟定位与模拟跑步工具。
+跨平台（Linux / Windows）桌面端 **iPhone (iOS) & Android (安卓)** 模拟定位与模拟跑步工具。
 
 ## 功能特性
 
-- **定点传送**：地图点击或地点搜索（Nominatim）快速定位，一键将 iPhone 虚拟定位到目标坐标；支持常用地点记录与坐标复制。
+- **双平台支持（iOS + Android）**：
+  - **iPhone (iOS)**：基于 `pymobiledevice3` 用户态隧道实现低延迟模拟定位与模拟跑步，支持**自动检测开发者模式状态**与**一键显示 iOS 16+ 隐藏的「开发者模式」入口**（AMFI）。
+  - **Android (安卓)**：支持 **Android 12+ 免安装原生 ADB (`cmd location`)** 以及内置轻量级 **星图安卓定位助手 APK**（兼容 Android 7–16 及小米/华为/OPPO/vivo 等国产机型，支持 GPS + 网络定位与实时配速/方向注入）。
+  - 支持多设备同时接入时的快捷切换，以及图文交互式 **「连接向导 / 新手引导」**。
+- **定点传送**：地图点击或地点搜索（Nominatim）快速定位，一键将手机虚拟定位到目标坐标；支持常用地点记录与坐标复制。
 - **模拟跑步**：
   - 地图自由点击绘制节点、拖拽节点微调、右键删除节点、闭合回路；
   - 支持通过 OSRM 步行路网**贴合真实道路/步道**（离线时自动回退直线）；
@@ -17,13 +21,15 @@
 
 ## Windows 版安装与使用
 
-### 方式一：直接下载 GitHub Releases 便携版
-前往本仓库的 [Releases](https://github.com/pyrider3/xingtu-location/releases) 下载 `XingtuLocation-Windows-x64.zip`，解压后进入 `星图定位` 目录双击运行 `星图定位.exe`。
+### 方式一：直接下载 GitHub Releases（推荐）
+前往本仓库的 [Releases](https://github.com/pyrider3/xingtu-location/releases) 下载：
+- **`XingtuLocation-Setup-x64.exe`（推荐新电脑）**：标准安装向导，免管理员权限一键安装并创建桌面快捷方式，内置 ADB 与安卓定位助手。
+- **`XingtuLocation-Windows-x64.zip`（便携免安装版）**：请务必**全部解压**整个 `星图定位` 文件夹后，双击 `星图定位\星图定位.exe` 运行（已内置防系统拦截 `.exe.config`、VC++ 运行库，若系统缺少 WebView2 会自动回退为 Edge 独立应用窗口）。
 
 ### 方式二：从源码运行或自行打包
-1. 提前安装 **Apple Devices**（Microsoft Store）或 **iTunes**（用于提供 Apple 移动设备 USB 驱动与 `usbmuxd` 服务）。
-2. 解锁 iPhone 并用数据线连接电脑、点击信任此电脑（iOS 16+ 需在隐私与安全性中开启**开发者模式**）。
-3. 双击 [windows/启动.bat](windows/启动.bat)（首次运行将自动创建 `.venv` 并安装 `windows/requirements.txt` 中的 `pymobiledevice3`、`pywebview`、`Pillow`），或手动执行：
+1. **连接 iPhone**：提前安装 **Apple Devices**（Microsoft Store）或 **iTunes**（提供 Apple USB 驱动）；打开软件内「连接向导」可一键在手机上显示并开启开发者模式。
+2. **连接 Android**：无需安装 iTunes！在手机开启 `开发者选项 → USB 调试` 即可。
+3. 双击 [windows/启动.bat](windows/启动.bat) 或手动执行：
 
 ```bat
 python -m venv .venv
@@ -37,13 +43,13 @@ python -m venv .venv
 windows\build_exe.bat
 ```
 
-Windows 版使用系统内置的 **Microsoft Edge WebView2** 渲染界面，纯 Python 通过 `pymobiledevice3` 原生 `usbmux` 与用户态隧道通信，无需管理员权限或额外的 `libimobiledevice` 可执行文件。
-
 ---
 
 ## Linux 版安装与使用
 
-需要 Linux、Python 3、GTK 4、Libadwaita、PyGObject、PangoCairo、Pillow、usbmuxd 和 libimobiledevice 工具，以及已解锁并信任电脑的 iPhone（iOS 16+ 需开启开发者模式）。
+需要 Linux、Python 3、GTK 4、Libadwaita、PyGObject、PangoCairo、Pillow，以及：
+- **iPhone**：`usbmuxd`、`libimobiledevice` 与 `pymobiledevice3`；
+- **Android**：`android-tools`（`adb`）；如需在旧版安卓或国产 ROM 上使用助手 APK，可从 [Releases](https://github.com/pyrider3/xingtu-location/releases) 下载 `xingtu-android-helper.apk` 放到项目目录的 `assets/` 下。
 
 ```sh
 python3 -m venv .venv
@@ -54,7 +60,7 @@ python3 -m venv .venv
 在 Arch Linux 上，系统依赖可通过以下命令安装：
 
 ```sh
-sudo pacman -S python-gobject gtk4 libadwaita python-pillow usbmuxd libimobiledevice
+sudo pacman -S python-gobject gtk4 libadwaita python-pillow usbmuxd libimobiledevice android-tools
 ```
 
 如需指定外部 `pymobiledevice3` 虚拟环境路径，可设置环境变量 `XINGTU_ENV_PYTHON` 或 `PYMOBILEDEVICE3`。
@@ -64,4 +70,5 @@ sudo pacman -S python-gobject gtk4 libadwaita python-pillow usbmuxd libimobilede
 ## 注意事项
 
 - 地图底图使用 OpenStreetMap（暗夜/极简样式在本地进行色调转换）及 Esri 卫星影像，地点搜索使用 Nominatim，道路贴合使用 OSRM 公共步行路由。
-- 程序通过持久化 `pymobiledevice3` 用户态隧道（`--userspace`）维持模拟坐标与跑步更新；停止模拟或关闭窗口时会尝试调用 `clear` 恢复真实 GPS。若手机位置仍停留在模拟坐标，请重启 iPhone。
+- 程序退出或点击「停止并恢复真实定位」时会自动清理模拟坐标；若手机位置仍未刷新，iPhone 请重启设备，Android 请开关一次系统定位服务。
+- Windows 启动日志位于 `%LOCALAPPDATA%\XingtuLocation\startup.log`。
