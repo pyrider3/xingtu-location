@@ -55,6 +55,7 @@ DATA_DIR = Path(GLib.get_user_data_dir()) / "xingtu-location"
 HISTORY_PATH = DATA_DIR / "recent.json"
 PREFS_PATH = DATA_DIR / "prefs.json"
 RECENT_LIMIT = 10
+TERMS_VERSION = "1"
 
 TRANSPORT_UI: dict[str, dict] = {
     "run": {
@@ -660,6 +661,29 @@ entry.wifi-entry {
 button.hud-map-btn.has-update {
     color: @accent;
 }
+
+button.hud-map-btn.sponsor-btn {
+    color: #f59e0b;
+}
+
+button.hud-map-btn.sponsor-btn:hover {
+    background-color: rgba(245, 158, 11, 0.14);
+    color: #f59e0b;
+}
+
+.sponsor-qr-card {
+    background-color: #ffffff;
+    border: 1px solid rgba(15, 23, 42, 0.10);
+    border-radius: 18px;
+    padding: 14px 16px 12px 16px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.18);
+}
+
+.sponsor-qr-caption {
+    font-size: 12px;
+    font-weight: 700;
+    color: #334155;
+}
 """
 
 DARK_VARS = """
@@ -814,6 +838,7 @@ def load_prefs(default_dark: bool) -> dict:
         "target_duration_s": 0.0,
         "auto_restore_on_target": True,
         "follow_runner": True,
+        "terms_accepted_version": "",
     }
     try:
         loaded = json.loads(PREFS_PATH.read_text(encoding="utf-8"))
@@ -904,6 +929,12 @@ class Window(Adw.ApplicationWindow):
         self._update_notes_scroll: Gtk.ScrolledWindow | None = None
         self._update_dl_btn: Gtk.Button | None = None
         self._update_recheck_btn: Gtk.Button | None = None
+        self._terms_window: Gtk.Window | None = None
+        self._terms_sub_lbl: Gtk.Label | None = None
+        self._terms_decline_btn: Gtk.Button | None = None
+        self._terms_accept_btn: Gtk.Button | None = None
+        self._terms_mandatory = False
+        self._sponsor_window: Gtk.Window | None = None
         self.update_info: dict | None = None
         self.searching = False
         self.needs_restore = False
@@ -951,6 +982,8 @@ class Window(Adw.ApplicationWindow):
         self.timer = GLib.timeout_add_seconds(4, self._refresh_device)
         self._refresh_device()
         GLib.timeout_add_seconds(4, self._bg_check_updates)
+        if str(self.prefs.get("terms_accepted_version") or "") != TERMS_VERSION:
+            GLib.idle_add(self._show_first_run_terms)
 
     # ---------- Theme & Icon Management ----------
 
@@ -973,6 +1006,8 @@ class Window(Adw.ApplicationWindow):
             return "#34d399" if self.dark_mode else "#059669"
         if role == "danger":
             return "#f87171"
+        if role == "amber":
+            return "#f59e0b"
         if role == "muted":
             return "#94a3b8" if self.dark_mode else "#64748b"
         return "#f1f5f9" if self.dark_mode else "#0f172a"
@@ -1107,6 +1142,17 @@ class Window(Adw.ApplicationWindow):
         self.update_btn.set_child(update_inner)
         self.update_btn.connect("clicked", lambda _: self._open_update_dialog())
         util_pill.append(self.update_btn)
+
+        sponsor_btn = Gtk.Button()
+        sponsor_btn.add_css_class("hud-map-btn")
+        sponsor_btn.add_css_class("sponsor-btn")
+        sponsor_btn.set_tooltip_text("如果觉得好用，可以请我们喝杯奶茶")
+        sponsor_inner = hbox(5)
+        sponsor_inner.append(self._register_icon(icon_widget("coffee", 14, "#f59e0b"), "coffee", 14, "amber"))
+        sponsor_inner.append(make_label("赞赏"))
+        sponsor_btn.set_child(sponsor_inner)
+        sponsor_btn.connect("clicked", lambda _: self._open_sponsor_dialog())
+        util_pill.append(sponsor_btn)
 
         theme_btn = Gtk.Button()
         theme_btn.add_css_class("hud-map-btn")
@@ -3312,6 +3358,190 @@ class Window(Adw.ApplicationWindow):
         else:
             self._check_updates_now()
         self._update_window.present()
+
+    # ---------- Terms of Use & Sponsor Dialogs ----------
+
+    def _show_first_run_terms(self) -> bool:
+        if not self.closing and str(self.prefs.get("terms_accepted_version") or "") != TERMS_VERSION:
+            self._open_terms_dialog(mandatory=True)
+        return GLib.SOURCE_REMOVE
+
+    def _open_terms_dialog(self, mandatory: bool = False) -> None:
+        self._terms_mandatory = mandatory
+        if self._terms_window is None:
+            win = Gtk.Window(title="使用条款与免责声明", transient_for=self, modal=True)
+            win.add_css_class("xingtu-root")
+            win.set_default_size(560, 520)
+
+            def _on_terms_close(_w: Gtk.Window) -> bool:
+                if self._terms_mandatory:
+                    return True  # Must accept or click decline to exit
+                win.set_visible(False)
+                return True
+
+            win.connect("close-request", _on_terms_close)
+            key_ctrl = Gtk.EventControllerKey()
+            key_ctrl.connect(
+                "key-pressed",
+                lambda _c, keyval, _kc, _st: True if (self._terms_mandatory and keyval == Gdk.KEY_Escape) else False,
+            )
+            win.add_controller(key_ctrl)
+
+            root = vbox(12)
+            root.set_margin_start(18)
+            root.set_margin_end(18)
+            root.set_margin_top(16)
+            root.set_margin_bottom(16)
+
+            header = vbox(2)
+            header.append(make_label("使用条款与免责声明", "brand-title"))
+            self._terms_sub_lbl = make_label(
+                "首次使用前请仔细阅读以下条款，同意后即可进入星图定位",
+                "muted-note",
+                wrap=True,
+            )
+            header.append(self._terms_sub_lbl)
+            root.append(header)
+
+            scroller = Gtk.ScrolledWindow()
+            scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            scroller.set_vexpand(True)
+            items = vbox(9)
+            items.append(self._make_step_card(
+                "1", "仅供学习交流与开发测试",
+                "本软件（星图定位）为开源技术工具，仅限用于位置服务开发调试、轨迹算法研究、地图坐标系（WGS-84 / GCJ-02 / BD-09）学习与个人合法技术交流参考。",
+                highlight=True,
+            ))
+            items.append(self._make_step_card(
+                "2", "严禁用于任何违法或违规用途",
+                "使用者须严格遵守所在国家与地区的法律法规及第三方应用服务协议，严禁将本软件用于虚假打卡、考试/体测作弊、欺诈或任何侵害他人合法权益的行为。",
+            ))
+            items.append(self._make_step_card(
+                "3", "风险与责任由使用者自行承担",
+                "本软件按“现状”免费开源提供，不附带任何明示或暗示担保。因使用本软件产生的一切操作后果、账号风险及法律责任均由使用者自行承担，作者不承担任何直接或间接责任。",
+            ))
+            items.append(self._make_step_card(
+                "4", "本地运行与隐私保护",
+                "本软件完全在本地设备运行，不收集、不上传任何手机设备标识、定位轨迹或个人隐私数据。",
+            ))
+            scroller.set_child(items)
+            root.append(scroller)
+
+            bottom = hbox(8)
+            decline_btn = Gtk.Button(label="不同意并退出")
+            decline_btn.add_css_class("cta-danger")
+
+            def _decline(_b) -> None:
+                self._terms_mandatory = False
+                win.set_visible(False)
+                self.close()
+
+            decline_btn.connect("clicked", _decline)
+            self._terms_decline_btn = decline_btn
+            bottom.append(decline_btn)
+
+            sp = Gtk.Box()
+            sp.set_hexpand(True)
+            bottom.append(sp)
+
+            accept_btn = Gtk.Button(label="我已阅读并同意")
+            accept_btn.add_css_class("cta-primary")
+
+            def _accept(_b) -> None:
+                self.prefs["terms_accepted_version"] = TERMS_VERSION
+                save_prefs(self.prefs)
+                self._terms_mandatory = False
+                win.set_visible(False)
+
+            accept_btn.connect("clicked", _accept)
+            self._terms_accept_btn = accept_btn
+            bottom.append(accept_btn)
+            root.append(bottom)
+
+            win.set_child(root)
+            self._terms_window = win
+
+        self._terms_window.set_deletable(not mandatory)
+        if self._terms_sub_lbl is not None:
+            self._terms_sub_lbl.set_text(
+                "首次使用前请仔细阅读以下条款，同意后即可进入星图定位"
+                if mandatory
+                else "以下为星图定位开源技术使用条款与免责声明"
+            )
+        if self._terms_decline_btn is not None:
+            self._terms_decline_btn.set_visible(mandatory)
+        if self._terms_accept_btn is not None:
+            self._terms_accept_btn.set_label("我已阅读并同意" if mandatory else "我已知晓")
+        self._terms_window.present()
+
+    def _open_sponsor_dialog(self) -> None:
+        if self._sponsor_window is None:
+            win = Gtk.Window(title="请我们喝杯奶茶", transient_for=self, modal=True)
+            win.add_css_class("xingtu-root")
+            win.set_default_size(430, 470)
+            win.connect("close-request", self._on_guide_close)
+
+            root = vbox(12)
+            root.set_margin_start(18)
+            root.set_margin_end(18)
+            root.set_margin_top(16)
+            root.set_margin_bottom(16)
+
+            header = vbox(2)
+            header.append(make_label("请我们喝杯奶茶 ☕", "brand-title"))
+            header.append(make_label("如果觉得星图定位做得还不错，欢迎微信赞赏支持一下", "muted-note", wrap=True))
+            root.append(header)
+
+            qr_card = vbox(8)
+            qr_card.add_css_class("sponsor-qr-card")
+            qr_card.set_halign(Gtk.Align.CENTER)
+            qr_path = APP_DIR / "sponsor-qr.jpg"
+            if qr_path.is_file():
+                pic = Gtk.Picture.new_for_filename(str(qr_path))
+                pic.set_size_request(240, 228)
+                pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+                qr_card.append(pic)
+            else:
+                qr_card.append(make_label("赞赏码图片未找到（sponsor-qr.jpg）", "muted-note"))
+            cap = make_label("微信扫一扫 · 请作者喝杯奶茶 / 咖啡", "sponsor-qr-caption")
+            cap.set_halign(Gtk.Align.CENTER)
+            qr_card.append(cap)
+            root.append(qr_card)
+
+            note = make_label(
+                "星图定位完全免费且开源，所有功能均无任何付费限制。\n赞赏纯属自愿，每一份鼓励都会成为持续维护与更新的动力，感谢支持！",
+                "muted-note",
+                wrap=True,
+            )
+            note.set_justify(Gtk.Justification.CENTER)
+            note.set_halign(Gtk.Align.CENTER)
+            root.append(note)
+
+            bottom = hbox(8)
+            terms_btn = Gtk.Button(label="查看使用条款")
+            terms_btn.add_css_class("chip-btn")
+
+            def _view_terms(_b) -> None:
+                win.set_visible(False)
+                self._open_terms_dialog(mandatory=False)
+
+            terms_btn.connect("clicked", _view_terms)
+            bottom.append(terms_btn)
+
+            sp = Gtk.Box()
+            sp.set_hexpand(True)
+            bottom.append(sp)
+
+            close_btn = Gtk.Button(label="关闭")
+            close_btn.add_css_class("cta-tonal")
+            close_btn.connect("clicked", lambda _: win.set_visible(False))
+            bottom.append(close_btn)
+            root.append(bottom)
+
+            win.set_child(root)
+            self._sponsor_window = win
+
+        self._sponsor_window.present()
 
     def _update_controls(self) -> None:
         enabled = not self.busy and not self.closing

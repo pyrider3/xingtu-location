@@ -910,6 +910,68 @@
     inline-size: min(520px, calc(100vw - 32px));
   }
 
+  dialog.terms-dialog {
+    inline-size: min(560px, calc(100vw - 32px));
+  }
+
+  dialog.sponsor-dialog {
+    inline-size: min(440px, calc(100vw - 32px));
+  }
+
+  .sponsor-pill-btn {
+    color: #f59e0b;
+
+    &:hover {
+      background-color: rgba(245, 158, 11, 0.14);
+      color: #f59e0b;
+    }
+  }
+
+  .sponsor-body {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    padding: 4px 2px 2px;
+  }
+
+  .sponsor-qr-card {
+    background-color: #ffffff;
+    border-radius: 18px;
+    padding: 14px 16px 12px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.18);
+    border: 1px solid rgba(15, 23, 42, 0.08);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .sponsor-qr-img {
+    display: block;
+    inline-size: 236px;
+    block-size: auto;
+    border-radius: 10px;
+    object-fit: contain;
+  }
+
+  .sponsor-qr-caption {
+    font-size: 12px;
+    font-weight: 700;
+    color: #334155;
+    text-align: center;
+  }
+
+  .sponsor-note {
+    text-align: center;
+    line-height: 1.55;
+    margin: 0;
+  }
+
+  .terms-list {
+    margin-top: 2px;
+  }
+
   .update-notes {
     max-block-size: 260px;
     overflow-y: auto;

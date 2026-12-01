@@ -225,6 +225,15 @@ class DesktopBridge:
         target.write_text(gpx_text, encoding="utf-8")
         return {"saved": True, "path": str(target)}
 
+    def quit_app(self) -> dict:
+        self._controller.quit_requested = True
+        if self._window is not None:
+            try:
+                self._window.destroy()
+            except Exception:
+                pass
+        return {"ok": True}
+
 
 def _find_chromium_browser() -> str | None:
     candidates = [
@@ -277,7 +286,14 @@ def _run_browser_app_fallback(url: str, controller: StudioController) -> None:
     # Wait for user session: exit cleanly when browser process ends or frontend heartbeat stops.
     started_at = time.monotonic()
     while True:
-        time.sleep(1.0)
+        time.sleep(0.5)
+        if controller.quit_requested:
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            break
         elapsed = time.monotonic() - started_at
         if proc is not None and proc.poll() is not None:
             # If Chromium handed off to an existing profile process immediately (< 3s), rely on heartbeat instead

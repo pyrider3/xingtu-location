@@ -9,6 +9,7 @@ repo_root = Path(SPECPATH).resolve().parent
 
 datas = [
     (str(repo_root / "icon.svg"), "."),
+    (str(repo_root / "sponsor-qr.jpg"), "."),
     (str(repo_root / "windows" / "icon.ico"), "windows"),
     (str(repo_root / "windows" / "web"), "windows/web"),
 ]

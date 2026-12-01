@@ -101,6 +101,11 @@ SVG_PATHS: dict[str, str] = {
         '<path d="M21 12a9 9 0 1 1-2.64-6.36"/>'
         '<path d="M21 3v6h-6"/>'
     ),
+    "coffee": (
+        '<path d="M17 8h1a4 4 0 1 1 0 8h-1"/>'
+        '<path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z"/>'
+        '<path d="M6 2v3M10 2v3M14 2v3"/>'
+    ),
 }
 
 _TEXTURE_CACHE: dict[tuple[str, int, str], Gdk.Texture] = {}

@@ -11,6 +11,7 @@ on:
       - "android_worker.py"
       - "routing.py"
       - "icon.svg"
+      - "sponsor-qr.jpg"
       - "android-helper/**"
       - "windows/**"
       - ".github/workflows/build-windows.yml"

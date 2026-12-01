@@ -240,6 +240,7 @@ class StudioController:
         self.update_info: dict[str, Any] | None = None
         self.last_heartbeat = time.monotonic()
         self.client_seen = False
+        self.quit_requested = False
 
         self._stop_probe = threading.Event()
         self._probe_thread = threading.Thread(target=self._probe_loop, daemon=True, name="win-usb-probe")
@@ -319,6 +320,7 @@ class StudioController:
             "target_duration_s": 0.0,
             "auto_restore_on_target": True,
             "follow_runner": True,
+            "terms_accepted_version": "",
         }
         try:
             loaded = json.loads(self.prefs_path.read_text(encoding="utf-8"))
@@ -423,6 +425,7 @@ class StudioController:
             "target_duration_s",
             "auto_restore_on_target",
             "follow_runner",
+            "terms_accepted_version",
         )
         with self.lock:
             for key in allowed:
@@ -706,6 +709,13 @@ def create_server(controller: StudioController, port: int = 0) -> ThreadingHTTPS
             if path == "/icon.svg":
                 self._send_bytes((BASE_DIR / "icon.svg").read_bytes(), "image/svg+xml")
                 return
+            if path == "/sponsor-qr.jpg":
+                qr_path = BASE_DIR / "sponsor-qr.jpg"
+                if qr_path.is_file():
+                    self._send_bytes(qr_path.read_bytes(), "image/jpeg", cache="public, max-age=86400")
+                else:
+                    self._send_json({"error": "Not found"}, code=404)
+                return
             if path == "/api/state":
                 self._send_json(controller.get_state())
                 return
@@ -768,6 +778,9 @@ def create_server(controller: StudioController, port: int = 0) -> ThreadingHTTPS
                         self._send_json({"error": "链接不在允许范围内"}, code=400)
                 elif path == "/api/heartbeat":
                     controller.touch_heartbeat()
+                    self._send_json({"ok": True})
+                elif path == "/api/quit":
+                    controller.quit_requested = True
                     self._send_json({"ok": True})
                 elif path == "/api/pin/start":
                     self._send_json(controller.start_pin(float(body["lat"]), float(body["lon"]), body.get("name", "地图选点")))

@@ -68,8 +68,19 @@ sudo pacman -S python-gobject gtk4 libadwaita python-pillow usbmuxd libimobilede
 
 ---
 
-## 注意事项
+## 使用条款与免责声明
 
-- 地图底图使用 OpenStreetMap（暗夜/极简样式在本地进行色调转换）及 Esri 卫星影像，地点搜索使用 Nominatim，道路贴合使用 OSRM 公共步行路由。
+- 本软件仅供位置服务开发调试、轨迹算法研究、地图坐标系（WGS-84 / GCJ-02 / BD-09）学习与个人合法技术交流参考，严禁用于任何违法违规、虚假打卡、作弊或侵害他人合法权益的用途；使用本软件产生的一切后果与责任由使用者自行承担。
+- 地图底图使用高德地图（自动 WGS-84 ↔ GCJ-02 纠偏）、OpenStreetMap（暗夜/极简样式本地色调转换）及 Esri 卫星影像，道路贴合使用 OSRM 公共路由。
 - 程序退出或点击「停止并恢复真实定位」时会自动清理模拟坐标；若手机位置仍未刷新，iPhone 请重启设备，Android 请开关一次系统定位服务。
 - Windows 启动日志位于 `%LOCALAPPDATA%\XingtuLocation\startup.log`。
+
+---
+
+## 请我们喝杯奶茶 ☕
+
+星图定位完全免费且开源，没有任何付费限制。如果觉得软件做得不错、帮到了你，欢迎微信扫码请作者喝杯奶茶 / 咖啡，感谢支持！
+
+<p align="left">
+  <img src="sponsor-qr.jpg" alt="微信赞赏码" width="240">
+</p>

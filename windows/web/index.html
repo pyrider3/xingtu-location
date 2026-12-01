@@ -53,6 +53,10 @@
           <span>更新</span>
           <span id="update-dot" class="update-dot" hidden aria-hidden="true"></span>
         </button>
+        <button id="sponsor-open-btn" class="hud-map-btn guide-pill-btn sponsor-pill-btn" type="button" title="如果觉得好用，可以请我们喝杯奶茶">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 8h1a4 4 0 1 1 0 8h-1"/><path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z"/><path d="M6 2v3M10 2v3M14 2v3"/></svg>
+          <span>赞赏</span>
+        </button>
         <button id="theme-toggle-btn" class="hud-map-btn" type="button" title="切换深色/浅色界面" aria-label="切换深色或浅色界面">
           <svg class="icon icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
           <svg class="icon icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11Z"/></svg>
@@ -583,6 +587,90 @@
             <button class="cta-tonal compact-close" type="submit" value="close">关闭</button>
           </form>
         </div>
+      </footer>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Terms of Use / Disclaimer Dialog (mandatory on first launch: closedby="none") -->
+  <dialog id="terms-dialog" class="guide-dialog terms-dialog" closedby="none" aria-labelledby="terms-dialog-title">
+    <div class="guide-shell">
+      <header class="guide-header">
+        <div>
+          <h1 id="terms-dialog-title" class="guide-title">使用条款与免责声明</h1>
+          <p id="terms-subtitle" class="muted-note guide-subtitle">首次使用前请仔细阅读以下条款，同意后即可进入星图定位</p>
+        </div>
+        <button id="terms-close-x" class="icon-btn" type="button" aria-label="关闭使用条款" hidden>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </header>
+
+      <div class="guide-body">
+        <ol class="step-list terms-list">
+          <li class="step-item highlight-step">
+            <span class="step-num">1</span>
+            <div class="step-content">
+              <strong>仅供学习交流与开发测试</strong>
+              <p>本软件（星图定位）为开源技术工具，<b>仅限用于位置服务开发调试、轨迹算法研究、地图坐标系（WGS-84 / GCJ-02 / BD-09）学习与个人合法技术交流参考</b>。</p>
+            </div>
+          </li>
+          <li class="step-item">
+            <span class="step-num">2</span>
+            <div class="step-content">
+              <strong>严禁用于任何违法或违规用途</strong>
+              <p>使用者须严格遵守所在国家与地区的法律法规及第三方应用服务协议，严禁将本软件用于虚假打卡、考试/体测作弊、欺诈或任何侵害他人合法权益的行为。</p>
+            </div>
+          </li>
+          <li class="step-item">
+            <span class="step-num">3</span>
+            <div class="step-content">
+              <strong>风险与责任由使用者自行承担</strong>
+              <p>本软件按“现状”免费开源提供，不附带任何明示或暗示担保。因使用本软件产生的一切操作后果、账号风险及法律责任均由使用者自行承担，作者不承担任何直接或间接责任。</p>
+            </div>
+          </li>
+          <li class="step-item">
+            <span class="step-num">4</span>
+            <div class="step-content">
+              <strong>本地运行与隐私保护</strong>
+              <p>本软件完全在本地设备运行，不收集、不上传任何手机设备标识、定位轨迹或个人隐私数据。</p>
+            </div>
+          </li>
+        </ol>
+        <div id="terms-declined-note" class="feedback-banner warn" role="status" hidden>您未同意使用条款，请直接关闭本窗口退出软件。</div>
+      </div>
+
+      <footer class="guide-footer">
+        <button id="terms-decline-btn" class="cta-danger" type="button">不同意并退出</button>
+        <button id="terms-accept-btn" class="cta-primary compact-cta" type="button" autofocus>我已阅读并同意</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Sponsor / Buy Me a Coffee Dialog -->
+  <dialog id="sponsor-dialog" class="guide-dialog sponsor-dialog" closedby="any" aria-labelledby="sponsor-dialog-title">
+    <div class="guide-shell">
+      <header class="guide-header">
+        <div>
+          <h1 id="sponsor-dialog-title" class="guide-title">请我们喝杯奶茶 ☕</h1>
+          <p class="muted-note guide-subtitle">如果觉得星图定位做得还不错，欢迎微信赞赏支持一下</p>
+        </div>
+        <button id="sponsor-close-x" class="icon-btn" type="button" aria-label="关闭赞赏窗口" autofocus>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </header>
+
+      <div class="sponsor-body">
+        <div class="sponsor-qr-card">
+          <img class="sponsor-qr-img" src="/sponsor-qr.jpg" alt="微信赞赏码：can you buy me a coffee" width="236" height="224">
+          <div class="sponsor-qr-caption">微信扫一扫 · 请作者喝杯奶茶 / 咖啡</div>
+        </div>
+        <p class="muted-note sponsor-note">星图定位完全免费且开源，所有功能均无任何付费限制。<br>赞赏纯属自愿，每一份鼓励都会成为持续维护与更新的动力，感谢支持！</p>
+      </div>
+
+      <footer class="guide-footer">
+        <button id="sponsor-terms-btn" class="chip-btn" type="button">查看使用条款</button>
+        <form method="dialog">
+          <button class="cta-tonal compact-close" type="submit" value="close">关闭</button>
+        </form>
       </footer>
     </div>
   </dialog>

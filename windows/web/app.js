@@ -839,6 +839,8 @@ class CanvasMap {
 
 /* ---------- App State & UI Controller ---------- */
 
+const TERMS_VERSION = "1";
+
 const appState = {
   mode: "pin",
   selected: null,
@@ -860,6 +862,7 @@ const appState = {
   targetDurationS: 0,
   autoRestoreOnTarget: true,
   followRunner: true,
+  termsAccepted: false,
   dockCollapsed: false,
   busy: false,
   appVersion: "4.1.0",
@@ -1696,19 +1699,44 @@ function openUpdateDialog() {
   else checkUpdatesNow();
 }
 
-function wireModalDialog(dialog) {
+function openTermsDialog(mandatory = false) {
+  const dialog = $("terms-dialog");
+  if (!dialog) return;
+  dialog.dataset.mandatory = mandatory ? "true" : "false";
+  dialog.setAttribute("closedby", mandatory ? "none" : "any");
+  $("terms-close-x").hidden = mandatory;
+  $("terms-decline-btn").hidden = !mandatory;
+  $("terms-declined-note").hidden = true;
+  $("terms-accept-btn").textContent = mandatory ? "我已阅读并同意" : "我已知晓";
+  $("terms-subtitle").textContent = mandatory
+    ? "首次使用前请仔细阅读以下条款，同意后即可进入星图定位"
+    : "以下为星图定位开源技术使用条款与免责声明";
+  if (!dialog.open) dialog.showModal();
+}
+
+function openSponsorDialog() {
+  const dialog = $("sponsor-dialog");
+  if (!dialog) return;
+  if (!dialog.open) dialog.showModal();
+}
+
+function wireModalDialog(dialog, { lightDismiss = true } = {}) {
   if (!dialog) return;
   dialog.addEventListener("close", () => {
     dialog.returnValue = "";
   });
   dialog.addEventListener("cancel", (event) => {
+    if (dialog.dataset.mandatory === "true") {
+      event.preventDefault();
+      return;
+    }
     if (!supportsTopLayerExit()) {
       event.preventDefault();
       closeTopLayer(dialog);
     }
   });
   // Fallback for engines without native <dialog closedby="any">
-  if (!("closedBy" in HTMLDialogElement.prototype)) {
+  if (lightDismiss && !("closedBy" in HTMLDialogElement.prototype)) {
     const isOutside = (e) => {
       const r = dialog.getBoundingClientRect();
       return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
@@ -1716,6 +1744,7 @@ function wireModalDialog(dialog) {
     let pressedOutside = false;
     dialog.addEventListener("pointerdown", (e) => { pressedOutside = isOutside(e); });
     dialog.addEventListener("pointerup", (e) => {
+      if (dialog.dataset.mandatory === "true") return;
       if (pressedOutside && isOutside(e)) closeTopLayer(dialog);
     });
   }
@@ -2244,6 +2273,49 @@ async function init() {
     }
   };
   wireModalDialog(updateDialog);
+
+  // Sponsor / Buy Me a Coffee Modal wiring
+  const sponsorDialog = $("sponsor-dialog");
+  $("sponsor-open-btn").onclick = () => openSponsorDialog();
+  $("sponsor-close-x").onclick = () => closeTopLayer(sponsorDialog);
+  $("sponsor-terms-btn").onclick = () => {
+    closeTopLayer(sponsorDialog).then(() => openTermsDialog(false));
+  };
+  wireModalDialog(sponsorDialog);
+
+  // Terms of Use Modal wiring (mandatory on first launch)
+  const termsDialog = $("terms-dialog");
+  $("terms-close-x").onclick = () => {
+    if (termsDialog.dataset.mandatory !== "true") closeTopLayer(termsDialog);
+  };
+  $("terms-accept-btn").onclick = async () => {
+    if (!appState.termsAccepted) {
+      appState.termsAccepted = true;
+      try {
+        await api("/api/prefs", { terms_accepted_version: TERMS_VERSION });
+      } catch (e) {}
+    }
+    termsDialog.dataset.mandatory = "false";
+    closeTopLayer(termsDialog);
+  };
+  $("terms-decline-btn").onclick = async () => {
+    $("terms-declined-note").hidden = false;
+    try {
+      await api("/api/quit", {});
+    } catch (e) {}
+    if (window.pywebview?.api?.quit_app) {
+      try {
+        await window.pywebview.api.quit_app();
+      } catch (e) {}
+    }
+    try { window.close(); } catch (e) {}
+  };
+  wireModalDialog(termsDialog);
+
+  appState.termsAccepted = prefs.terms_accepted_version === TERMS_VERSION;
+  if (!appState.termsAccepted) {
+    openTermsDialog(true);
+  }
 
   setInterval(pollState, 900);
 }
