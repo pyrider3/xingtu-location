@@ -115,9 +115,21 @@ if "--android-worker" in sys.argv:
         raise SystemExit(1)
 
 if "--self-test" in sys.argv:
+    def _trace(step: str) -> None:
+        _log(f"[self-test] {step}")
+        if sys.stderr is not None:
+            try:
+                sys.stderr.write(f"[self-test] {step}\n")
+                sys.stderr.flush()
+            except Exception:
+                pass
+
+    _trace("start")
     _unblock_downloaded_binaries()
+    _trace("unblock done")
     report: dict[str, object] = {"ok": True, "platform": sys.platform, "frozen": bool(getattr(sys, "frozen", False))}
     try:
+        _trace("import routing/app/workers")
         import android_worker  # noqa: E402
         import app  # noqa: E402, F401
         import ios_worker  # noqa: E402, F401
@@ -131,18 +143,24 @@ if "--self-test" in sys.argv:
         report["helper_apk_found"] = apk is not None
         report["helper_apk_path"] = str(apk) if apk else ""
         if sys.platform == "win32":
-            import clr  # noqa: F401
+            _trace("import webview")
             import webview  # noqa: F401
+            _trace("import clr")
+            import clr  # noqa: F401
+            _trace("import webview.platforms.winforms")
             import webview.platforms.winforms  # noqa: F401
-
+            _trace("winforms imported ok")
             report["webview_winforms_ok"] = True
     except BaseException as exc:
+        _trace(f"exception: {type(exc).__name__}: {exc}")
         report["ok"] = False
         report["error"] = f"{type(exc).__name__}: {exc}"
         report["traceback"] = traceback.format_exc()
     sys.stdout.write(json.dumps(report, ensure_ascii=False) + "\n")
     sys.stdout.flush()
-    raise SystemExit(0 if report["ok"] else 1)
+    _trace("done, exiting")
+    # Use os._exit after flushing to avoid pythonnet CLR teardown deadlocks in headless mode
+    os._exit(0 if report["ok"] else 1)
 
 # PyInstaller console=False sets sys.stdout/sys.stderr to None when not piped.
 if sys.stdout is None:

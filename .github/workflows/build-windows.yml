@@ -61,7 +61,7 @@ jobs:
 
       - name: Verify backend & worker imports
         run: |
-          python -c "import routing, app, ios_worker, android_worker; from windows import win_backend; print('Imports OK')"
+          python -c "import routing, app, ios_worker, android_worker, webview, clr; from windows import win_backend; print('Imports OK')"
           python ios_worker.py --probe-once
           python android_worker.py --probe-once
 
@@ -80,10 +80,14 @@ jobs:
           # 1. Self-test: imports + pythonnet/clr + webview.platforms.winforms + bundled adb + helper apk
           $st = Start-Process -FilePath $exe -ArgumentList "--self-test" -RedirectStandardOutput "smoke_selftest.json" -RedirectStandardError "smoke_selftest.err" -PassThru
           $exited = $st.WaitForExit(30000)
-          if (-not $exited) { $st | Stop-Process -Force; throw "Self-test timed out" }
+          if (-not $exited) { $st | Stop-Process -Force }
           Write-Host "=== smoke_selftest.json ==="
           if (Test-Path "smoke_selftest.json") { Get-Content "smoke_selftest.json" }
+          Write-Host "=== smoke_selftest.err ==="
           if (Test-Path "smoke_selftest.err") { Get-Content "smoke_selftest.err" }
+          $logFile = Join-Path $env:LOCALAPPDATA "XingtuLocation\startup.log"
+          if (Test-Path $logFile) { Write-Host "=== startup.log ==="; Get-Content $logFile }
+          if (-not $exited) { throw "Self-test timed out" }
           if ($st.ExitCode -ne 0) { throw "Self-test failed with exit code $($st.ExitCode)" }
           $json = Get-Content "smoke_selftest.json" -Raw | ConvertFrom-Json
           if (-not $json.ok) { throw "Self-test reported ok=false" }
@@ -101,10 +105,11 @@ jobs:
           $motwExe = Join-Path $motwDir "星图定位.exe"
           $mt = Start-Process -FilePath $motwExe -ArgumentList "--self-test" -RedirectStandardOutput "smoke_motw.json" -RedirectStandardError "smoke_motw.err" -PassThru
           $exited = $mt.WaitForExit(30000)
-          if (-not $exited) { $mt | Stop-Process -Force; throw "MOTW self-test timed out" }
+          if (-not $exited) { $mt | Stop-Process -Force }
           Write-Host "=== smoke_motw.json (Zone.Identifier attached) ==="
           if (Test-Path "smoke_motw.json") { Get-Content "smoke_motw.json" }
           if (Test-Path "smoke_motw.err") { Get-Content "smoke_motw.err" }
+          if (-not $exited) { throw "MOTW self-test timed out" }
           if ($mt.ExitCode -ne 0) { throw "MOTW self-test failed with exit code $($mt.ExitCode)" }
           Remove-Item -Recurse -Force $motwDir
 
