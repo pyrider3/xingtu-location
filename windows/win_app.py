@@ -22,6 +22,13 @@ BASE_DIR = (
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
+for _stream in (sys.stdout, sys.stderr, sys.stdin):
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 
 def _local_app_dir() -> Path:
     if sys.platform == "win32":
@@ -156,7 +163,7 @@ if "--self-test" in sys.argv:
         report["ok"] = False
         report["error"] = f"{type(exc).__name__}: {exc}"
         report["traceback"] = traceback.format_exc()
-    sys.stdout.write(json.dumps(report, ensure_ascii=False) + "\n")
+    sys.stdout.write(json.dumps(report, ensure_ascii=True) + "\n")
     sys.stdout.flush()
     _trace("done, exiting")
     # Use os._exit after flushing to avoid pythonnet CLR teardown deadlocks in headless mode
@@ -373,9 +380,11 @@ def main() -> int:
 
 if __name__ == "__main__":
     try:
-        raise SystemExit(main())
-    except SystemExit:
-        raise
+        rc = main()
+        os._exit(rc)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 0
+        os._exit(code)
     except BaseException as exc:
         tb = traceback.format_exc()
         _log(f"FATAL UNHANDLED EXCEPTION:\n{tb}")
@@ -385,4 +394,4 @@ if __name__ == "__main__":
             f"如果你是从压缩包直接双击运行，请先将整个压缩包完全解压后再打开。\n"
             f"详细日志：{LOG_PATH}",
         )
-        raise SystemExit(1)
+        os._exit(1)

@@ -33,7 +33,13 @@ _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def _subprocess_kwargs() -> dict[str, Any]:
-    return {"creationflags": _CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+    env = os.environ.copy()
+    env.setdefault("PYTHONUTF8", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    kw: dict[str, Any] = {"env": env}
+    if sys.platform == "win32":
+        kw["creationflags"] = _CREATE_NO_WINDOW
+    return kw
 
 
 def _resolve_tool() -> Path | None:
