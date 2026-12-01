@@ -1535,7 +1535,7 @@ class Window(Adw.ApplicationWindow):
         # Speed slider (live adjustable, range adapts to run/bike/drive)
         t_cfg = TRANSPORT_MODES.get(self.transport_mode, TRANSPORT_MODES["run"])
         self.speed_scale = Gtk.Scale.new_with_range(
-            Gtk.Orientation.HORIZONTAL, float(t_cfg["min_kmh"]), float(t_cfg["max_kmh"]), 0.1
+            Gtk.Orientation.HORIZONTAL, float(t_cfg["min_speed"]), float(t_cfg["max_speed"]), 0.1
         )
         self.speed_scale.add_css_class("pace-slider")
         self.speed_scale.set_draw_value(False)
@@ -1761,7 +1761,7 @@ class Window(Adw.ApplicationWindow):
             self.map.center_on(self.selected["lat"], self.selected["lon"], zoom=max(14, self.map.zoom), left_inset=inset)
 
     def _on_tile_state(self, text: str) -> bool:
-        if not self.closing:
+        if not self.closing and hasattr(self, "map_note"):
             if text:
                 self.map_note.set_text(text)
                 self.map_note.set_visible(True)
@@ -2248,8 +2248,8 @@ class Window(Adw.ApplicationWindow):
     def _rebuild_transport_ui(self, reset_speed: bool = False) -> None:
         t_cfg = TRANSPORT_MODES.get(self.transport_mode, TRANSPORT_MODES["run"])
         ui_cfg = TRANSPORT_UI.get(self.transport_mode, TRANSPORT_UI["run"])
-        min_v = float(t_cfg["min_kmh"])
-        max_v = float(t_cfg["max_kmh"])
+        min_v = float(t_cfg["min_speed"])
+        max_v = float(t_cfg["max_speed"])
         step_v = 1.0 if self.transport_mode == "drive" else 0.1
 
         self._updating_speed_ui = True
@@ -2283,7 +2283,7 @@ class Window(Adw.ApplicationWindow):
         if start_lbl is not None:
             start_lbl.set_text(f"开始模拟{ui_cfg['verb']}")
 
-        next_speed = float(t_cfg["default_kmh"]) if reset_speed else max(min_v, min(max_v, self.speed_kmh))
+        next_speed = float(t_cfg["default_speed"]) if reset_speed else max(min_v, min(max_v, self.speed_kmh))
         self._apply_speed(next_speed, sync_slider=True)
 
     def _on_speed_changed(self, scale: Gtk.Scale) -> None:
@@ -2296,7 +2296,7 @@ class Window(Adw.ApplicationWindow):
 
     def _apply_speed(self, speed_kmh: float, sync_slider: bool) -> None:
         t_cfg = TRANSPORT_MODES.get(self.transport_mode, TRANSPORT_MODES["run"])
-        self.speed_kmh = max(float(t_cfg["min_kmh"]), min(float(t_cfg["max_kmh"]), float(speed_kmh)))
+        self.speed_kmh = max(float(t_cfg["min_speed"]), min(float(t_cfg["max_speed"]), float(speed_kmh)))
         self.prefs["speed_kmh"] = self.speed_kmh
         save_prefs(self.prefs)
         if sync_slider:
