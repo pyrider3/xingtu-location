@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo;
 import android.location.Location;
 import android.location.LocationManager;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -24,11 +25,14 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 
 /**
  * Lightweight mock-location foreground service controlled over ADB loopback TCP (127.0.0.1:19876)
  * or explicit intents from the Xingtu Location desktop app.
+ * Injects synchronized mock fixes across gps, network, and fused providers with realistic satellite extras.
  */
 public class MockLocationService extends Service {
     public static final String ACTION_START_BRIDGE = "com.xingtu.mockhelper.START_BRIDGE";
@@ -39,21 +43,24 @@ public class MockLocationService extends Service {
     private static final String TAG = "XingtuMock";
     private static final String CHANNEL_ID = "xingtu_mock_channel";
     private static final int NOTIF_ID = 1091;
-    private static final String[] PROVIDERS = new String[] {
+    private static final String[] CANDIDATE_PROVIDERS = new String[] {
         LocationManager.GPS_PROVIDER,
-        LocationManager.NETWORK_PROVIDER
+        LocationManager.NETWORK_PROVIDER,
+        "fused"
     };
 
     private LocationManager locationManager;
     private Handler mainHandler;
+    private final List<String> activeProviders = new ArrayList<>();
     private volatile boolean active = false;
     private volatile double curLat = 0.0;
     private volatile double curLon = 0.0;
     private volatile double curAlt = 35.0;
     private volatile float curSpeed = 0.0f;
     private volatile float curBearing = 0.0f;
-    private volatile float curAccuracy = 3.2f;
+    private volatile float curAccuracy = 3.0f;
     private volatile boolean providersRegistered = false;
+    private int tickSeq = 0;
 
     private ServerSocket serverSocket;
     private Thread serverThread;
@@ -70,7 +77,7 @@ public class MockLocationService extends Service {
             } catch (Throwable t) {
                 Log.w(TAG, "tick push error: " + t.getMessage());
             }
-            mainHandler.postDelayed(this, 1000L);
+            mainHandler.postDelayed(this, 500L);
         }
     };
 
@@ -95,7 +102,7 @@ public class MockLocationService extends Service {
             double lon = readDoubleExtra(intent, "lon", curLon);
             float speed = (float) readDoubleExtra(intent, "speed", 0.0);
             float bearing = (float) readDoubleExtra(intent, "bearing", 0.0);
-            float accuracy = (float) readDoubleExtra(intent, "accuracy", 3.2);
+            float accuracy = (float) readDoubleExtra(intent, "accuracy", 3.0);
             applyLocation(lat, lon, speed, bearing, accuracy);
         } else if (ACTION_CLEAR.equals(action)) {
             clearLocation();
@@ -168,7 +175,6 @@ public class MockLocationService extends Service {
             try {
                 startForeground(NOTIF_ID, notif);
             } catch (Throwable ignored) {
-                // Keep service running even if foreground location permission wasn't granted yet
             }
         }
     }
@@ -177,22 +183,27 @@ public class MockLocationService extends Service {
         if (locationManager == null) {
             return "NO_LOCATION_MANAGER";
         }
-        if (providersRegistered) {
+        if (providersRegistered && !activeProviders.isEmpty()) {
             return null;
         }
-        int registeredCount = 0;
+        activeProviders.clear();
         String lastErr = null;
-        for (String provider : PROVIDERS) {
+        for (String provider : CANDIDATE_PROVIDERS) {
+            // "fused" test provider requires Android 12+ (API 31)
+            if ("fused".equals(provider) && Build.VERSION.SDK_INT < 31) {
+                continue;
+            }
             try {
                 try {
                     locationManager.removeTestProvider(provider);
                 } catch (Throwable ignored) {
                 }
+                boolean isGps = LocationManager.GPS_PROVIDER.equals(provider);
                 // POWER_USAGE_LOW = 1, ACCURACY_FINE = 1 (compatible across API 24-36)
                 locationManager.addTestProvider(
                     provider,
                     false, // requiresNetwork
-                    false, // requiresSatellite
+                    isGps, // requiresSatellite (realistic property for GPS provider)
                     false, // requiresCell
                     false, // hasMonetaryCost
                     true,  // supportsAltitude
@@ -202,14 +213,28 @@ public class MockLocationService extends Service {
                     1      // accuracy
                 );
                 locationManager.setTestProviderEnabled(provider, true);
-                registeredCount++;
+                activeProviders.add(provider);
             } catch (SecurityException se) {
                 lastErr = "MOCK_PERMISSION_DENIED";
             } catch (Throwable t) {
-                lastErr = t.getClass().getSimpleName() + ":" + t.getMessage();
+                // Retry GPS without requiresSatellite if ROM rejects it
+                if (LocationManager.GPS_PROVIDER.equals(provider)) {
+                    try {
+                        locationManager.addTestProvider(provider, false, false, false, false, true, true, true, 1, 1);
+                        locationManager.setTestProviderEnabled(provider, true);
+                        activeProviders.add(provider);
+                        continue;
+                    } catch (SecurityException se2) {
+                        lastErr = "MOCK_PERMISSION_DENIED";
+                    } catch (Throwable t2) {
+                        lastErr = t2.getClass().getSimpleName() + ":" + t2.getMessage();
+                    }
+                } else {
+                    lastErr = t.getClass().getSimpleName() + ":" + t.getMessage();
+                }
             }
         }
-        if (registeredCount > 0) {
+        if (!activeProviders.isEmpty()) {
             providersRegistered = true;
             return null;
         }
@@ -240,7 +265,7 @@ public class MockLocationService extends Service {
         }
         if (!wasActive) {
             mainHandler.removeCallbacks(tickRunnable);
-            mainHandler.postDelayed(tickRunnable, 1000L);
+            mainHandler.postDelayed(tickRunnable, 500L);
             ensureForeground(String.format(Locale.US, "模拟定位中 %.5f, %.5f", lat, lon));
         }
         return null;
@@ -250,27 +275,39 @@ public class MockLocationService extends Service {
         if (locationManager == null || !active) {
             return;
         }
+        tickSeq = (tickSeq + 1) & 0x7fffffff;
         long nowMs = System.currentTimeMillis();
         long nowNs = SystemClock.elapsedRealtimeNanos();
-        for (String provider : PROVIDERS) {
+        // Tiny sub-meter jitter keeps timestamps and fixes fresh for strict SDKs
+        double jitterLat = ((tickSeq % 3) - 1) * 0.0000008;
+        double jitterLon = (((tickSeq / 3) % 3) - 1) * 0.0000008;
+        float acc = Math.max(1.8f, curAccuracy + ((tickSeq % 5) - 2) * 0.25f);
+        int sats = 10 + (tickSeq % 5);
+
+        for (String provider : activeProviders) {
             try {
                 Location loc = new Location(provider);
-                loc.setLatitude(curLat);
-                loc.setLongitude(curLon);
+                loc.setLatitude(curLat + jitterLat);
+                loc.setLongitude(curLon + jitterLon);
                 loc.setAltitude(curAlt);
-                loc.setAccuracy(curAccuracy);
+                loc.setAccuracy(acc);
                 loc.setSpeed(curSpeed);
                 loc.setBearing(curBearing);
                 loc.setTime(nowMs);
                 loc.setElapsedRealtimeNanos(nowNs);
                 if (Build.VERSION.SDK_INT >= 26) {
-                    loc.setBearingAccuracyDegrees(5.0f);
-                    loc.setSpeedAccuracyMetersPerSecond(0.5f);
-                    loc.setVerticalAccuracyMeters(3.0f);
+                    loc.setBearingAccuracyDegrees(4.5f);
+                    loc.setSpeedAccuracyMetersPerSecond(0.4f);
+                    loc.setVerticalAccuracyMeters(2.8f);
                 }
+                Bundle extras = new Bundle();
+                extras.putInt("satellites", sats);
+                extras.putInt("maxCn0", 38);
+                extras.putInt("meanCn0", 31);
+                loc.setExtras(extras);
                 locationManager.setTestProviderLocation(provider, loc);
             } catch (IllegalArgumentException ignored) {
-                // Provider may not exist on this device
+                // Provider may have been cleared externally; re-register on next command
             }
         }
     }
@@ -281,7 +318,7 @@ public class MockLocationService extends Service {
             mainHandler.removeCallbacks(tickRunnable);
         }
         if (locationManager != null) {
-            for (String provider : PROVIDERS) {
+            for (String provider : CANDIDATE_PROVIDERS) {
                 try {
                     locationManager.setTestProviderEnabled(provider, false);
                 } catch (Throwable ignored) {
@@ -292,6 +329,7 @@ public class MockLocationService extends Service {
                 }
             }
         }
+        activeProviders.clear();
         providersRegistered = false;
         ensureForeground("已恢复真实定位");
     }
@@ -362,7 +400,7 @@ public class MockLocationService extends Service {
                 double lon = Double.parseDouble(parts[2]);
                 float speed = parts.length >= 4 ? Float.parseFloat(parts[3]) : 0.0f;
                 float bearing = parts.length >= 5 ? Float.parseFloat(parts[4]) : 0.0f;
-                float accuracy = parts.length >= 6 ? Float.parseFloat(parts[5]) : 3.2f;
+                float accuracy = parts.length >= 6 ? Float.parseFloat(parts[5]) : 3.0f;
                 String err = applyLocation(lat, lon, speed, bearing, accuracy);
                 return err == null ? "OK" : ("ERR " + err);
             } catch (NumberFormatException nfe) {

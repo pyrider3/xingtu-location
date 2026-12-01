@@ -432,6 +432,13 @@
                 </div>
               </div>
             </li>
+            <li class="step-item">
+              <span class="step-num">5</span>
+              <div class="step-content">
+                <strong>若个别 App 仍显示真实位置（重要排查）</strong>
+                <p>请先在手机 <b>设置 → 位置信息 → 提高精确度</b> 中关闭 <b>WLAN 扫描</b> 与 <b>蓝牙扫描</b>（避免 Wi-Fi 把定位拉回原点）。注意：安卓免 Root 模式下系统会强制附加 <code>isMock</code> 标记，<b>微信（位置共享/小程序）</b>等内置反模拟风控的 App 可能会主动忽略模拟 GPS 并回退到基站/Wi-Fi；强检测 App 建议优先使用 iPhone，或配合 Root + LSPosed 隐藏模拟位置模块。</p>
+              </div>
+            </li>
           </ol>
         </section>
       </div>

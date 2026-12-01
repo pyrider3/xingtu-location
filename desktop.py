@@ -2684,6 +2684,12 @@ class Window(Adw.ApplicationWindow):
                     ("手机打开开发者选项", "chip-btn", lambda _: self._run_helper_action(open_android_dev_options, "正在手机上打开开发者选项…", in_guide=True)),
                 ],
             ))
+            and_page.append(self._make_step_card(
+                "5", "若个别 App 仍显示真实位置（重要排查）",
+                "请先在手机 设置 → 位置信息 → 提高精确度 中关闭「WLAN 扫描」与「蓝牙扫描」，防止 Wi-Fi 将坐标拉回原点。"
+                "注意：安卓免 Root 模式下系统会给模拟坐标附加 isMock 标记，微信等自带反模拟风控的 App 可能会主动忽略并回退基站/Wi-Fi 定位；"
+                "强检测场景建议优先使用 iPhone，或配合 Root + LSPosed 隐藏模拟模块。",
+            ))
             and_scroll.set_child(and_page)
             stack.add_named(and_scroll, "android")
 

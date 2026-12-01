@@ -15,6 +15,7 @@ from typing import Any
 
 HELPER_PACKAGE = "com.xingtu.mockhelper"
 HELPER_SERVICE = f"{HELPER_PACKAGE}/.MockLocationService"
+HELPER_MIN_VERSION_CODE = 2
 HELPER_PORT = 19876
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -369,7 +370,7 @@ def setup_android_device(serial: str | None = None) -> dict[str, Any]:
         except Exception as exc:
             return {"ok": False, "ready": False, "message": f"安装定位助手超时或出错：{exc}"}
 
-        # Grant runtime permissions quietly
+        # Grant runtime permissions and background exemption quietly (prevents OEM freezer from halting mock ticks)
         for perm in (
             "android.permission.ACCESS_FINE_LOCATION",
             "android.permission.ACCESS_COARSE_LOCATION",
@@ -377,6 +378,15 @@ def setup_android_device(serial: str | None = None) -> dict[str, Any]:
         ):
             try:
                 _run_adb(["shell", "pm", "grant", HELPER_PACKAGE, perm], serial=dev_serial, timeout=4.0)
+            except Exception:
+                pass
+        for bg_cmd in (
+            ["shell", "dumpsys", "deviceidle", "whitelist", f"+{HELPER_PACKAGE}"],
+            ["shell", "appops", "set", HELPER_PACKAGE, "RUN_IN_BACKGROUND", "allow"],
+            ["shell", "appops", "set", HELPER_PACKAGE, "RUN_ANY_IN_BACKGROUND", "allow"],
+        ):
+            try:
+                _run_adb(bg_cmd, serial=dev_serial, timeout=4.0)
             except Exception:
                 pass
 
@@ -450,6 +460,17 @@ def emit(payload: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
+def _installed_helper_version(serial: str) -> int:
+    try:
+        res = _run_adb(["shell", f"dumpsys package {HELPER_PACKAGE} | grep -m1 versionCode="], serial=serial, timeout=3.5)
+        for token in res.stdout.split():
+            if token.startswith("versionCode="):
+                return int(token.split("=", 1)[1].strip())
+    except Exception:
+        pass
+    return 0
+
+
 class AndroidSession:
     """Manages an active mock-location session on one Android device (Helper APK TCP or cmd location)."""
 
@@ -466,8 +487,9 @@ class AndroidSession:
         sdk = int(props.get("sdk", 0) or 0)
         installed, helper_allowed, _ = _inspect_mock_caps(self.serial)
 
-        # Auto-install & grant helper APK if bundled and not yet ready (gives best speed/bearing/network support)
-        if not helper_allowed and resolve_helper_apk() is not None:
+        # Auto-install or auto-upgrade helper APK if bundled and missing/outdated/unallowed
+        need_upgrade = installed and _installed_helper_version(self.serial) < HELPER_MIN_VERSION_CODE
+        if (not helper_allowed or need_upgrade) and resolve_helper_apk() is not None:
             setup_res = setup_android_device(self.serial)
             if setup_res.get("ready"):
                 installed, helper_allowed = True, True
@@ -494,6 +516,11 @@ class AndroidSession:
         raise RuntimeError("安卓设备需要配置模拟位置应用：请点击「一键配置安卓定位助手」")
 
     def _connect_helper(self) -> None:
+        # Ensure OEM battery freezer does not pause 500ms mock ticks when switching apps
+        try:
+            _run_adb(["shell", "dumpsys", "deviceidle", "whitelist", f"+{HELPER_PACKAGE}"], serial=self.serial, timeout=3.5)
+        except Exception:
+            pass
         # Start foreground service on device
         start_args = [
             "shell", "am", "start-foreground-service",
@@ -544,7 +571,7 @@ class AndroidSession:
             )
         added: list[str] = []
         last_err = ""
-        for provider in ("gps", "fused"):
+        for provider in ("gps", "network", "fused"):
             _run_adb(["shell", "cmd", "location", "providers", "remove-test-provider", provider], serial=self.serial, timeout=4.0)
             r = _run_adb(
                 [
@@ -668,7 +695,7 @@ def clear_cmd_location_once(serial: str | None = None) -> bool:
     if not target:
         return False
     ok = False
-    for provider in ("gps", "fused"):
+    for provider in ("gps", "network", "fused"):
         try:
             _run_adb(["shell", "cmd", "location", "providers", "set-test-provider-enabled", provider, "false"], serial=target, timeout=4.0)
             r = _run_adb(["shell", "cmd", "location", "providers", "remove-test-provider", provider], serial=target, timeout=4.0)
