@@ -1453,6 +1453,13 @@ function renderSetupBanner(state) {
       { label: "刷新检测", cls: "chip-btn", onClick: () => runHelperAction("/api/device/refresh", "正在重新检测设备…") },
       { label: "安卓连接步骤", cls: "chip-btn", onClick: () => openSetupGuide("android") },
     ];
+  } else if (code === "ios_wifi_needs_rp_pair") {
+    key = "ios_wifi_needs_rp_pair";
+    title = `已在局域网发现 ${state.device_name || "iPhone"}，需完成一次无线密钥配对`;
+    desc = "iOS 17+ 无线控制需要先在插线状态下执行一次免弹窗密钥交换：请短暂插上数据线并解锁手机，再点下方按钮，成功后即可永久拔线无线使用。";
+    actions = [
+      { label: "打开无线配对", cls: "cta-primary compact-cta", onClick: () => openWifiDialog() },
+    ];
   } else if (code === "android_need_mock_app") {
     key = "android_need_mock_app";
     title = "需要为安卓手机配置模拟位置权限";
@@ -1565,7 +1572,7 @@ function updateDeviceStatus(state) {
       dot.classList.add("connected");
       $("device-sub").textContent = "模拟定位维持中 · 自动保活";
     }
-  } else if (state.status_code === "dev_mode_off" || state.status_code === "needs_trust" || state.status_code === "android_unauthorized" || state.status_code === "android_need_mock_app") {
+  } else if (state.status_code === "dev_mode_off" || state.status_code === "needs_trust" || state.status_code === "ios_wifi_needs_rp_pair" || state.status_code === "android_unauthorized" || state.status_code === "android_need_mock_app") {
     dot.classList.add("retrying");
     $("device-sub").textContent = state.hint || "请按上方提示完成首次配置";
   } else if (state.driver_missing) {

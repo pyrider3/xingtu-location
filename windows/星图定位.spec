@@ -59,6 +59,9 @@ if sys.platform == "win32":
 
 for pkg in (
     "pymobiledevice3",
+    "pmd_pytcp",
+    "pmd_net_addr",
+    "sslpsk_pmd3",
     "webview",
     "clr_loader",
     "pythonnet",

@@ -2688,6 +2688,14 @@ class Window(Adw.ApplicationWindow):
                 ("刷新检测", "chip-btn", lambda _: self._refresh_device()),
                 ("安卓步骤", "chip-btn", lambda _: self._open_setup_guide("android")),
             ]
+        elif code == "ios_wifi_needs_rp_pair":
+            key = "ios_wifi_needs_rp_pair"
+            name = str(info.get("device_name") or "iPhone")
+            title = f"已在局域网发现 {name}，需完成一次无线隧道密钥配对"
+            desc = "iOS 17+ 无线控制需要先在插线状态下执行一次免弹窗密钥交换：请短暂插上数据线并解锁手机，再点下方按钮，成功后即可永久拔线无线使用。"
+            actions = [
+                ("打开无线配对", "cta-primary", lambda _: self._open_wifi_dialog()),
+            ]
         elif code == "android_need_mock_app":
             key = "android_need_mock_app"
             title = "需要配置安卓模拟位置权限"
@@ -2781,7 +2789,7 @@ class Window(Adw.ApplicationWindow):
             else:
                 self.status_dot.add_css_class("connected")
                 self.device_sub.set_text("模拟定位维持中 · 自动保活")
-        elif status_code in ("dev_mode_off", "needs_trust", "device_locked", "android_unauthorized", "android_need_mock_app"):
+        elif status_code in ("dev_mode_off", "needs_trust", "device_locked", "ios_wifi_needs_rp_pair", "android_unauthorized", "android_need_mock_app"):
             self.status_dot.add_css_class("retrying")
             self.device_sub.set_text(hint)
         elif self.connected:
@@ -3144,7 +3152,7 @@ class Window(Adw.ApplicationWindow):
             ios_card = vbox(8)
             ios_card.add_css_class("card")
             ios_card.append(make_label("iPhone (iOS) 局域网无线连接", "section-title"))
-            ios_card.append(make_label("先通过数据线连接并信任 iPhone，点下方按钮开启系统 Wi-Fi 同步。之后保持同一 Wi-Fi，拔线等待 3–8 秒即可自动无线发现。", "muted-note", wrap=True))
+            ios_card.append(make_label("先通过数据线临时连接并解锁 iPhone，点下方按钮会同时开启 Wi-Fi 同步并完成免弹窗无线隧道密钥配对。成功后即可拔掉数据线，同 Wi-Fi 下等待 3–6 秒自动无线连接使用。", "muted-note", wrap=True))
             ios_btn = Gtk.Button(label="一键开启 iPhone 无线连接")
             ios_btn.add_css_class("cta-primary")
             ios_btn.set_halign(Gtk.Align.START)

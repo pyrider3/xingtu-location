@@ -205,7 +205,7 @@ def probe_android_devices() -> dict[str, Any]:
         if len(tokens) < 2:
             continue
         serial, state = tokens[0], tokens[1]
-        is_wifi = ":" in serial
+        is_wifi = (":" in serial) or ("._adb-tls-" in serial)
         conn_type = "wifi" if is_wifi else "usb"
         if state == "unauthorized":
             result["devices"].append({
@@ -318,11 +318,13 @@ def enable_android_wifi(serial: str | None = None, port: int = 5555) -> dict[str
     for dev in probe.get("devices", []):
         if dev.get("state") != "device":
             continue
-        if serial and dev.get("serial") == serial and ":" not in str(dev["serial"]):
-            usb_target = str(dev["serial"])
+        ser = str(dev.get("serial", ""))
+        is_usb = (":" not in ser) and ("._adb-tls-" not in ser)
+        if serial and ser == serial and is_usb:
+            usb_target = ser
             break
-        if not serial and ":" not in str(dev.get("serial", "")):
-            usb_target = str(dev["serial"])
+        if not serial and is_usb:
+            usb_target = ser
             break
     if not usb_target:
         return {

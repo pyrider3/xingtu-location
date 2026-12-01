@@ -164,7 +164,7 @@ def probe_ios_device() -> dict[str, Any]:
         "hint": "请用数据线连接 iPhone 并解锁屏幕",
     }
 
-    # On Linux with idevice_id, check USB (-l) and Wi-Fi (-n) quickly before spawning worker python
+    # On Linux with idevice_id, check USB (-l) quickly; if no USB iPhone, fall through to ios_worker mDNS Wi-Fi probe!
     idevice_id = shutil.which("idevice_id")
     if idevice_id and not getattr(sys, "frozen", False):
         try:
@@ -176,71 +176,58 @@ def probe_ios_device() -> dict[str, Any]:
                 **_subprocess_kwargs(),
             )
             udids = [line.strip() for line in res_usb.stdout.splitlines() if line.strip()]
-            is_wifi_only = False
-            if not udids:
-                res_net = subprocess.run(
-                    [idevice_id, "-n"],
-                    capture_output=True,
-                    text=True,
-                    timeout=3,
-                    **_subprocess_kwargs(),
-                )
-                udids = [line.strip() for line in res_net.stdout.splitlines() if line.strip()]
-                is_wifi_only = bool(udids)
-            if not udids:
-                return empty
-            # An iPhone IS attached (USB or Wi-Fi) — get rich Developer Mode status via ios_worker if available
-            rich = _run_ios_helper("--probe-once", timeout=7.0)
-            if isinstance(rich, dict) and rich.get("connected"):
-                return rich
-            udid = udids[0]
-            name = "iPhone"
-            ios_ver = ""
-            ideviceinfo = shutil.which("ideviceinfo")
-            if ideviceinfo:
-                try:
-                    info_args = [ideviceinfo, "-u", udid] + (["-n"] if is_wifi_only else [])
-                    n = subprocess.run(
-                        info_args + ["-k", "DeviceName"],
-                        capture_output=True, text=True, timeout=3, **_subprocess_kwargs(),
-                    )
-                    if n.stdout.strip():
-                        name = n.stdout.strip()
-                    v = subprocess.run(
-                        info_args + ["-k", "ProductVersion"],
-                        capture_output=True, text=True, timeout=3, **_subprocess_kwargs(),
-                    )
-                    ios_ver = v.stdout.strip()
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
-            conn_lbl = "Wi-Fi 无线就绪" if is_wifi_only else "USB 就绪"
-            return {
-                **empty,
-                "connected": True,
-                "connection_type": "wifi" if is_wifi_only else "usb",
-                "serial": udid,
-                "name": name,
-                "ios_version": ios_ver,
-                "paired": True,
-                "status_code": "ready",
-                "hint": f"{'iOS ' + ios_ver + ' · ' if ios_ver else ''}{conn_lbl} · 点击开始即可模拟",
-            }
+            if udids:
+                # A USB iPhone IS attached — get rich Developer Mode status via ios_worker if available
+                rich = _run_ios_helper("--probe-once", timeout=7.5)
+                if isinstance(rich, dict) and rich.get("connected"):
+                    return rich
+                udid = udids[0]
+                name = "iPhone"
+                ios_ver = ""
+                ideviceinfo = shutil.which("ideviceinfo")
+                if ideviceinfo:
+                    try:
+                        info_args = [ideviceinfo, "-u", udid]
+                        n = subprocess.run(
+                            info_args + ["-k", "DeviceName"],
+                            capture_output=True, text=True, timeout=3, **_subprocess_kwargs(),
+                        )
+                        if n.stdout.strip():
+                            name = n.stdout.strip()
+                        v = subprocess.run(
+                            info_args + ["-k", "ProductVersion"],
+                            capture_output=True, text=True, timeout=3, **_subprocess_kwargs(),
+                        )
+                        ios_ver = v.stdout.strip()
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                return {
+                    **empty,
+                    "connected": True,
+                    "connection_type": "usb",
+                    "serial": udid,
+                    "name": name,
+                    "ios_version": ios_ver,
+                    "paired": True,
+                    "status_code": "ready",
+                    "hint": f"{'iOS ' + ios_ver + ' · ' if ios_ver else ''}USB 就绪 · 点击开始即可模拟",
+                }
         except (OSError, subprocess.TimeoutExpired):
-            return empty
+            pass
 
-    rich = _run_ios_helper("--probe-once", timeout=6.0)
+    rich = _run_ios_helper("--probe-once", timeout=8.5)
     if isinstance(rich, dict) and "connected" in rich:
         return rich
     return empty
 
 
 def probe_devices(preferred_platform: str = "auto", preferred_serial: str = "") -> dict[str, Any]:
-    """Probe both iOS (usbmux) and Android (ADB) devices in parallel and pick the active device."""
+    """Probe both iOS (USB + LAN Wi-Fi mDNS) and Android (ADB USB + Wi-Fi) devices in parallel."""
     with ThreadPoolExecutor(max_workers=2) as pool:
         f_ios = pool.submit(probe_ios_device)
         f_and = pool.submit(probe_android_devices)
         try:
-            ios_info = f_ios.result(timeout=8.0)
+            ios_info = f_ios.result(timeout=10.0)
         except Exception:
             ios_info = {"connected": False, "driver_missing": False}
         try:
@@ -286,12 +273,16 @@ def probe_devices(preferred_platform: str = "auto", preferred_serial: str = "") 
     else:
         active_platform = "none"
         device_name = ""
-        if ios_driver_missing:
+        if ios_info.get("status_code") == "ios_wifi_needs_rp_pair":
+            status_code = "ios_wifi_needs_rp_pair"
+            device_name = str(ios_info.get("name") or "iPhone")
+            hint = str(ios_info.get("hint") or "检测到局域网 iPhone，请短暂插线一次点「无线」→「一键开启 iPhone 无线连接」")
+        elif ios_driver_missing:
             status_code = "driver_missing"
             hint = "连接 iPhone 需安装 Apple Devices / iTunes；安卓开启 USB 调试即可直连"
         else:
             status_code = "disconnected"
-            hint = "支持 iPhone 与 Android：请用数据线连接手机（新用户可点「连接向导」）"
+            hint = "支持 iPhone 与 Android：请用数据线连接或点右上角「无线」配对"
 
     return {
         "connected": active is not None,

@@ -1,14 +1,16 @@
-"""Persistent asyncio worker for iOS GPS simulation, probing, pairing, and Developer Mode reveal."""
+"""Persistent asyncio worker for iOS GPS simulation (USB + Wi-Fi RemotePairing), probing, pairing, and Developer Mode reveal."""
 
 from __future__ import annotations
 
 import asyncio
+from contextlib import AsyncExitStack, suppress
 import json
 import sys
 import threading
-from typing import Any
+from typing import Any, cast
 
 from pymobiledevice3 import usbmux
+from pymobiledevice3.bonjour import iter_browse_remotepairing
 from pymobiledevice3.exceptions import (
     AmfiError,
     ConnectionFailedToUsbmuxdError,
@@ -22,9 +24,24 @@ from pymobiledevice3.exceptions import (
     PasscodeRequiredError,
     PasswordRequiredError,
     UserDeniedPairingError,
+    UserspaceTunnelUnavailableError,
 )
-from pymobiledevice3.lockdown import create_using_usbmux
-from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
+from pymobiledevice3.lockdown import create_using_usbmux, get_mobdev2_lockdowns
+from pymobiledevice3.remote import tunnel_service
+from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
+from pymobiledevice3.remote.tunnel_service import (
+    PEER_ALT_IRK_KEY,
+    RemotePairingCompletedError,
+    RemotePairingLockdownService,
+    get_remote_pairing_tunnel_services,
+    iter_remote_pair_records_by_identifier,
+)
+from pymobiledevice3.remote.userspace_tunnel import (
+    UserspaceDialPlane,
+    UserspaceRsdTunnel,
+    UserspaceTun,
+    _lifecycle_lock,
+)
 from pymobiledevice3.services.amfi import AmfiService
 from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
 from pymobiledevice3.services.dvt.instruments.location_simulation import LocationSimulation
@@ -45,15 +62,48 @@ def emit(payload: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
+class WifiRemotePairingRequiredError(RuntimeError):
+    """Raised when an iPhone is reachable on Wi-Fi but lacks a RemotePairing tunnel record."""
+
+
+def _load_rp_alt_irks() -> dict[str, bytes]:
+    """Return {udid: altIRK} for all valid RemotePairing pair records on disk."""
+    irks: dict[str, bytes] = {}
+    try:
+        for identifier, _path, pair_record in iter_remote_pair_records_by_identifier():
+            alt_irk = pair_record.get(PEER_ALT_IRK_KEY)
+            if isinstance(alt_irk, (bytes, bytearray)) and alt_irk:
+                irks[str(identifier)] = bytes(alt_irk)
+    except Exception:
+        pass
+    return irks
+
+
+def _purge_stale_rp_records(udid: str) -> None:
+    """Delete legacy RemotePairing records for this UDID that lack PEER_ALT_IRK_KEY."""
+    try:
+        for identifier, path, pair_record in iter_remote_pair_records_by_identifier():
+            if str(identifier) == udid and not pair_record.get(PEER_ALT_IRK_KEY):
+                with suppress(OSError):
+                    path.unlink()
+    except Exception:
+        pass
+
+
 def classify_ios_error(exc: BaseException | str) -> tuple[str, str]:
     """Translate raw pymobiledevice3 exceptions into (error_code, Chinese hint)."""
+    if isinstance(exc, WifiRemotePairingRequiredError):
+        return ("ios_wifi_needs_rp_pair", str(exc))
     if isinstance(exc, ConnectionFailedToUsbmuxdError):
         return (
             "driver_missing",
             "未检测到 Apple USB 驱动服务，请先在 Microsoft Store 安装 Apple Devices 或 iTunes",
         )
     if isinstance(exc, (NoDeviceConnectedError, DeviceNotFoundError)):
-        return ("disconnected", "未检测到 iPhone，请检查数据线是否支持传输数据")
+        raw = str(exc)
+        if raw and ("局域网" in raw or "Wi-Fi" in raw or "无线" in raw):
+            return ("disconnected", raw)
+        return ("disconnected", "未检测到 iPhone，请检查数据线连接或确认手机与电脑在同一 Wi-Fi")
     if isinstance(exc, (PasswordRequiredError, PasscodeRequiredError)):
         return ("device_locked", "请先解锁 iPhone（输入锁屏密码）后再试")
     if isinstance(exc, (NotPairedError, NotTrustedError, PairingDialogResponsePendingError, UserDeniedPairingError)):
@@ -85,13 +135,120 @@ def classify_ios_error(exc: BaseException | str) -> tuple[str, str]:
     return ("ios_error", raw)
 
 
+async def _probe_wifi_ios(base: dict[str, Any]) -> dict[str, Any] | None:
+    """Discover a paired iPhone over LAN Wi-Fi via pure-Python mDNS (no usbmuxd/avahi required)."""
+    rp_irks = _load_rp_alt_irks()
+
+    # 1. Probe _apple-mobdev2._tcp (returns rich TcpLockdownClient with name, iOS version, dev mode)
+    found_ld = None
+    try:
+        gen = get_mobdev2_lockdowns(only_paired=True, timeout=2.0)
+        try:
+            async for _ip, ld in gen:
+                found_ld = ld
+                break
+        finally:
+            await gen.aclose()
+    except Exception:
+        found_ld = None
+
+    if found_ld is not None:
+        try:
+            udid = str(getattr(found_ld, "udid", "") or "")
+            vals = getattr(found_ld, "all_values", {}) or {}
+            name = str(vals.get("DeviceName") or getattr(found_ld, "display_name", "") or "iPhone")
+            ios_ver = str(vals.get("ProductVersion") or getattr(found_ld, "product_version", "") or "")
+            has_dev_mode = False
+            dev_enabled: bool | None = None
+            try:
+                has_dev_mode = bool(found_ld.has_developer_mode)
+                if has_dev_mode:
+                    dev_enabled = bool(await asyncio.wait_for(found_ld.get_developer_mode_status(), timeout=2.0))
+                else:
+                    dev_enabled = True
+            except Exception:
+                dev_enabled = None
+
+            base["connection_type"] = "wifi"
+            base["wifi_enabled"] = True
+            base["serial"] = udid
+            base["name"] = name
+            base["ios_version"] = ios_ver
+            base["paired"] = True
+            base["has_dev_mode"] = has_dev_mode
+            base["dev_mode_enabled"] = dev_enabled
+
+            if has_dev_mode and dev_enabled is False:
+                base["connected"] = True
+                base["status_code"] = "dev_mode_off"
+                base["hint"] = "iPhone 尚未开启「开发者模式」，请先插线并点击「一键显示开发者模式」开启"
+                return base
+
+            # On iOS 17+, wireless RSD tunnels require a RemotePairing record with altIRK
+            needs_rp = True
+            try:
+                major = int(ios_ver.split(".", 1)[0]) if ios_ver else 17
+                needs_rp = major >= 17
+            except ValueError:
+                needs_rp = True
+
+            if needs_rp and udid not in rp_irks:
+                base["connected"] = False
+                base["rp_paired"] = False
+                base["status_code"] = "ios_wifi_needs_rp_pair"
+                base["hint"] = (
+                    f"已在局域网发现 {name}，但尚未完成无线隧道密钥配对："
+                    "请短暂插线一次，点击「无线」→「一键开启 iPhone 无线连接」即可永久免线使用"
+                )
+                return base
+
+            base["connected"] = True
+            base["rp_paired"] = True
+            base["status_code"] = "ready"
+            ver_tag = f"iOS {ios_ver} · " if ios_ver else ""
+            base["hint"] = f"{ver_tag}Wi-Fi 无线就绪 · 点击开始即可模拟"
+            return base
+        finally:
+            with suppress(Exception):
+                await asyncio.wait_for(found_ld.close(), timeout=1.5)
+
+    # 2. Fallback: if we already have RemotePairing records, scan _remotepairing._tcp directly
+    if rp_irks:
+        matcher = getattr(tunnel_service, "_match_remote_pair_record", None)
+        if callable(matcher):
+            answers = iter_browse_remotepairing(timeout=1.8)
+            try:
+                async for answer in answers:
+                    matched_udid = matcher(answer, rp_irks)
+                    if matched_udid:
+                        host = str(getattr(answer, "host", "") or "").removesuffix(".local").removesuffix(".")
+                        base["connected"] = True
+                        base["connection_type"] = "wifi"
+                        base["wifi_enabled"] = True
+                        base["rp_paired"] = True
+                        base["serial"] = str(matched_udid)
+                        base["name"] = host or "iPhone"
+                        base["paired"] = True
+                        base["status_code"] = "ready"
+                        base["hint"] = "Wi-Fi 无线就绪 · 点击开始即可模拟"
+                        return base
+            except Exception:
+                pass
+            finally:
+                with suppress(Exception):
+                    await answers.aclose()
+
+    return None
+
+
 async def probe_usbmux_device() -> dict[str, Any]:
-    """Probe connected iPhone via usbmuxd, including pairing & Developer Mode diagnostics."""
+    """Probe connected iPhone via USB (usbmuxd) first, then LAN Wi-Fi (pure-Python mDNS)."""
     base: dict[str, Any] = {
         "connected": False,
         "platform": "ios",
         "connection_type": "usb",
         "wifi_enabled": None,
+        "rp_paired": False,
         "serial": "",
         "name": "",
         "ios_version": "",
@@ -101,111 +258,102 @@ async def probe_usbmux_device() -> dict[str, Any]:
         "has_dev_mode": False,
         "dev_mode_enabled": None,
         "status_code": "disconnected",
-        "hint": "请用数据线连接 iPhone 并解锁屏幕",
+        "hint": "请用数据线连接 iPhone，或在局域网内开启无线连接",
     }
+
+    usbmux_down = False
+    devices: list[Any] = []
     try:
-        devices = await asyncio.wait_for(usbmux.list_devices(), timeout=3.0)
+        devices = await asyncio.wait_for(usbmux.list_devices(), timeout=2.5)
     except ConnectionFailedToUsbmuxdError:
-        base["driver_missing"] = sys.platform == "win32"
-        base["status_code"] = "driver_missing" if sys.platform == "win32" else "usbmux_down"
-        base["hint"] = (
-            "请安装 Microsoft Store 版 Apple Devices 或 iTunes（安卓无需此驱动）"
-            if sys.platform == "win32"
-            else "请确认系统 usbmuxd 服务正在运行"
-        )
-        return base
+        usbmux_down = True
     except Exception:
-        return base
+        devices = []
 
     usb_devices = [d for d in devices if getattr(d, "is_usb", True)]
-    net_devices = [d for d in devices if not getattr(d, "is_usb", True)]
-    target = usb_devices[0] if usb_devices else (net_devices[0] if net_devices else None)
-    if target is None:
-        return base
+    if usb_devices:
+        dev = usb_devices[0]
+        serial = str(getattr(dev, "serial", "") or "")
+        base["connected"] = True
+        base["connection_type"] = "usb"
+        base["serial"] = serial
+        base["rp_paired"] = serial in _load_rp_alt_irks()
 
-    is_usb = bool(getattr(target, "is_usb", True))
-    conn_type = "usb" if is_usb else "wifi"
-    serial = str(getattr(target, "serial", "") or "")
-    base["connected"] = True
-    base["connection_type"] = conn_type
-    base["serial"] = serial
-    base["name"] = "iPhone"
-
-    try:
-        ld = await asyncio.wait_for(
-            create_using_usbmux(serial=serial, autopair=False),
-            timeout=3.0,
-        )
-    except Exception as exc:
-        code, hint = classify_ios_error(exc)
-        base["status_code"] = code if code in ("needs_trust", "device_locked", "dev_mode_off") else "needs_trust"
-        base["needs_trust"] = base["status_code"] in ("needs_trust", "device_locked")
-        base["hint"] = hint
-        return base
-
-    try:
-        all_vals = getattr(ld, "all_values", {}) or {}
-        name = all_vals.get("DeviceName")
-        version = all_vals.get("ProductVersion")
-        if not isinstance(name, str) or not name.strip():
-            try:
-                val = await asyncio.wait_for(ld.get_value(key="DeviceName"), timeout=1.5)
-                if isinstance(val, str):
-                    name = val
-            except Exception:
-                pass
-        if isinstance(name, str) and name.strip():
-            base["name"] = name.strip()
-        if isinstance(version, str) and version.strip():
-            base["ios_version"] = version.strip()
-
-        paired = bool(getattr(ld, "paired", False))
-        base["paired"] = paired
-        if not paired:
+        try:
+            ld = await asyncio.wait_for(
+                create_using_usbmux(serial=serial, autopair=False),
+                timeout=3.5,
+            )
+        except (NotPairedError, NotTrustedError, PairingDialogResponsePendingError, UserDeniedPairingError):
             base["needs_trust"] = True
             base["status_code"] = "needs_trust"
-            base["hint"] = "请解锁 iPhone 并在弹窗点击「信任此电脑」，或点下方触发配对"
+            base["hint"] = "请在 iPhone 屏幕点击「信任此电脑」并输入锁屏密码"
+            return base
+        except (PasswordRequiredError, PasscodeRequiredError):
+            base["status_code"] = "device_locked"
+            base["hint"] = "请先解锁 iPhone 屏幕（输入锁屏密码）"
+            return base
+        except Exception as exc:
+            code, hint = classify_ios_error(exc)
+            base["status_code"] = code
+            base["hint"] = hint
             return base
 
-        has_dev_mode = False
         try:
-            has_dev_mode = bool(ld.has_developer_mode)
-        except Exception:
-            if base["ios_version"]:
-                try:
-                    has_dev_mode = int(base["ios_version"].split(".", 1)[0]) >= 16
-                except ValueError:
-                    pass
-        base["has_dev_mode"] = has_dev_mode
+            vals = getattr(ld, "all_values", {}) or {}
+            base["name"] = str(vals.get("DeviceName") or getattr(ld, "display_name", "") or "iPhone")
+            base["ios_version"] = str(vals.get("ProductVersion") or getattr(ld, "product_version", "") or "")
+            base["paired"] = bool(getattr(ld, "paired", True))
 
-        if has_dev_mode:
+            if not base["paired"]:
+                base["needs_trust"] = True
+                base["status_code"] = "needs_trust"
+                base["hint"] = "请在 iPhone 屏幕点击「信任此电脑」并输入锁屏密码"
+                return base
+
+            has_dev = False
             try:
-                dev_enabled = bool(await asyncio.wait_for(ld.get_developer_mode_status(), timeout=2.5))
-                base["dev_mode_enabled"] = dev_enabled
-                if not dev_enabled:
-                    base["status_code"] = "dev_mode_off"
-                    base["hint"] = "尚未开启开发者模式：点击下方按钮一键显示入口，再前往设置开启并重启"
-                    return base
+                has_dev = bool(ld.has_developer_mode)
             except Exception:
-                base["dev_mode_enabled"] = None
-        else:
-            base["dev_mode_enabled"] = True
+                has_dev = False
+            base["has_dev_mode"] = has_dev
 
-        try:
-            base["wifi_enabled"] = bool(await asyncio.wait_for(ld.get_enable_wifi_connections(), timeout=1.5))
-        except Exception:
-            base["wifi_enabled"] = None
+            if has_dev:
+                try:
+                    dev_enabled = bool(await asyncio.wait_for(ld.get_developer_mode_status(), timeout=2.5))
+                    base["dev_mode_enabled"] = dev_enabled
+                    if not dev_enabled:
+                        base["status_code"] = "dev_mode_off"
+                        base["hint"] = "iPhone 尚未开启「开发者模式」，点击上方「一键显示开发者模式」按引导开启"
+                        return base
+                except Exception:
+                    base["dev_mode_enabled"] = None
+            else:
+                base["dev_mode_enabled"] = True
 
-        base["status_code"] = "ready"
-        ver_tag = f"iOS {base['ios_version']} · " if base["ios_version"] else ""
-        conn_lbl = "Wi-Fi 无线就绪" if base["connection_type"] == "wifi" else "USB 就绪"
-        base["hint"] = f"{ver_tag}{conn_lbl} · 点击开始即可模拟"
-        return base
-    finally:
-        try:
-            await asyncio.wait_for(ld.close(), timeout=1.5)
-        except Exception:
-            pass
+            try:
+                base["wifi_enabled"] = bool(await asyncio.wait_for(ld.get_enable_wifi_connections(), timeout=1.5))
+            except Exception:
+                base["wifi_enabled"] = None
+
+            base["status_code"] = "ready"
+            ver_tag = f"iOS {base['ios_version']} · " if base["ios_version"] else ""
+            base["hint"] = f"{ver_tag}USB 就绪 · 点击开始即可模拟"
+            return base
+        finally:
+            with suppress(Exception):
+                await asyncio.wait_for(ld.close(), timeout=1.5)
+
+    # No USB iPhone attached -> probe LAN Wi-Fi via pure-Python mDNS (works even when usbmuxd is stopped!)
+    wifi_res = await _probe_wifi_ios(dict(base))
+    if wifi_res is not None:
+        return wifi_res
+
+    if usbmux_down and sys.platform == "win32":
+        base["driver_missing"] = True
+        base["status_code"] = "driver_missing"
+        base["hint"] = "请安装 Microsoft Store 版 Apple Devices 或 iTunes（安卓无需此驱动）"
+    return base
 
 
 async def pair_ios_device(serial: str | None = None) -> dict[str, Any]:
@@ -236,10 +384,8 @@ async def pair_ios_device(serial: str | None = None) -> dict[str, Any]:
         except Exception:
             pass
     finally:
-        try:
+        with suppress(Exception):
             await asyncio.wait_for(ld.close(), timeout=1.5)
-        except Exception:
-            pass
 
     if has_dev and not dev_enabled:
         return {
@@ -254,7 +400,7 @@ async def pair_ios_device(serial: str | None = None) -> dict[str, Any]:
         "paired": True,
         "dev_mode_enabled": True,
         "status_code": "ready",
-        "message": f"已成功信任 {name}，可以开始模拟定位或模拟跑步！",
+        "message": f"已成功信任 {name}，可以开始模拟定位或模拟运动！",
     }
 
 
@@ -290,7 +436,7 @@ async def reveal_ios_developer_mode(serial: str | None = None) -> dict[str, Any]
                         "already_enabled": True,
                         "revealed": True,
                         "status_code": "ready",
-                        "message": "你的 iPhone 已经开启「开发者模式」，可以直接开始模拟定位或跑步！",
+                        "message": "你的 iPhone 已经开启「开发者模式」，可以直接开始模拟定位或运动！",
                     }
             except Exception:
                 pass
@@ -326,14 +472,12 @@ async def reveal_ios_developer_mode(serial: str | None = None) -> dict[str, Any]
         code, msg = classify_ios_error(exc)
         return {"ok": False, "status_code": code, "message": msg}
     finally:
-        try:
+        with suppress(Exception):
             await asyncio.wait_for(ld.close(), timeout=1.5)
-        except Exception:
-            pass
 
 
 async def enable_ios_wifi(serial: str | None = None) -> dict[str, Any]:
-    """Enable Wi-Fi lockdown sync on a USB-connected iPhone so it can be controlled wirelessly on LAN."""
+    """Enable Wi-Fi sync AND bootstrap the promptless RemotePairing tunnel record over USB."""
     try:
         ld = await asyncio.wait_for(
             create_using_usbmux(serial=serial or None, autopair=True, pair_timeout=20.0),
@@ -344,38 +488,225 @@ async def enable_ios_wifi(serial: str | None = None) -> dict[str, Any]:
             "ok": False,
             "message": "等待信任超时：请先用数据线连接并解锁 iPhone，点击信任后再开启无线连接。",
         }
+    except (ConnectionFailedToUsbmuxdError, NoDeviceConnectedError, DeviceNotFoundError):
+        return {
+            "ok": False,
+            "message": "请先用数据线临时连接 iPhone 并解锁屏幕，再点击此按钮完成一次无线密钥配对（配对完成后即可永久拔线使用）。",
+        }
     except Exception as exc:
         _, msg = classify_ios_error(exc)
         return {"ok": False, "message": msg}
 
     try:
+        udid = str(getattr(ld, "udid", "") or "")
+        name = str((getattr(ld, "all_values", {}) or {}).get("DeviceName") or "iPhone")
+
+        # 1. Enable iOS Wi-Fi lockdown sync
         await asyncio.wait_for(ld.set_enable_wifi_connections(True), timeout=5.0)
         enabled = bool(await asyncio.wait_for(ld.get_enable_wifi_connections(), timeout=3.0))
-        name = str((getattr(ld, "all_values", {}) or {}).get("DeviceName") or "iPhone")
+
+        # 2. Bootstrap RemotePairing pair record (promptless over USB lockdown!) for iOS 17+ Wi-Fi tunnels
+        rp_paired = False
+        rp_err = ""
+        if udid:
+            _purge_stale_rp_records(udid)
+        try:
+            rp = await asyncio.wait_for(RemotePairingLockdownService.create(ld), timeout=8.0)
+            try:
+                try:
+                    await asyncio.wait_for(rp.connect(autopair=True), timeout=15.0)
+                except RemotePairingCompletedError:
+                    # Expected: iOS closes the control channel right after saving the new pair record
+                    pass
+                rp_paired = True
+            finally:
+                with suppress(Exception):
+                    await asyncio.wait_for(rp.close(), timeout=2.0)
+        except InvalidServiceError:
+            # iOS < 17 does not need RemotePairing
+            rp_paired = True
+        except Exception as exc:
+            rp_err = str(exc)
+
+        if udid and udid in _load_rp_alt_irks():
+            rp_paired = True
+
+        if enabled and rp_paired:
+            return {
+                "ok": True,
+                "wifi_enabled": True,
+                "rp_paired": True,
+                "message": (
+                    f"已为 {name} 开启 Wi-Fi 同步并完成无线隧道密钥配对！"
+                    "保持手机与电脑在同一 Wi-Fi 下，现在可以直接拔掉数据线，等待 3–6 秒即自动无线连接。"
+                ),
+            }
+        if enabled and not rp_paired:
+            return {
+                "ok": False,
+                "wifi_enabled": True,
+                "rp_paired": False,
+                "message": f"已开启 Wi-Fi 同步，但无线隧道密钥配对失败（{rp_err or '请解锁手机后重试'}）。",
+            }
         return {
-            "ok": enabled,
+            "ok": False,
             "wifi_enabled": enabled,
-            "message": (
-                f"已为 {name} 开启局域网 Wi-Fi 连接！保持手机与电脑在同一 Wi-Fi 下，"
-                "拔掉数据线后等待 3–8 秒即可自动无线发现（首次无线连接需保持屏幕解锁）。"
-                if enabled
-                else "未能确认开启 Wi-Fi 连接，请检查手机是否已解锁并重试。"
-            ),
+            "rp_paired": rp_paired,
+            "message": "未能确认开启 Wi-Fi 连接，请检查手机是否已解锁并重试。",
         }
     except Exception as exc:
         _, msg = classify_ios_error(exc)
         return {"ok": False, "message": f"开启 iPhone 无线连接失败：{msg}"}
     finally:
-        try:
+        with suppress(Exception):
             await asyncio.wait_for(ld.close(), timeout=1.5)
+
+
+class UniversalIosTunnel:
+    """Root-free userspace RSD tunnel supporting BOTH USB (CoreDeviceProxy) and LAN Wi-Fi (RemotePairing)."""
+
+    def __init__(self, serial: str | None = None) -> None:
+        self.serial = serial or None
+        self._usb_tunnel: UserspaceRsdTunnel | None = None
+        self._wifi_stack: AsyncExitStack | None = None
+        self._wifi_watcher: asyncio.Task[None] | None = None
+        self.rsd: RemoteServiceDiscoveryService | None = None
+        self.transport: str = "none"  # "usb" | "wifi"
+
+    async def _has_usb_device(self) -> bool:
+        try:
+            devs = await asyncio.wait_for(usbmux.list_devices(), timeout=1.5)
         except Exception:
-            pass
+            return False
+        usb_devs = [d for d in devs if getattr(d, "is_usb", True)]
+        if not usb_devs:
+            return False
+        if not self.serial:
+            return True
+        return any(str(getattr(d, "serial", "")) == self.serial for d in usb_devs)
+
+    async def aopen(self) -> RemoteServiceDiscoveryService:
+        if self.rsd is not None:
+            return self.rsd
+
+        # 1. Prefer USB if physically connected
+        if await self._has_usb_device():
+            usb = UserspaceRsdTunnel(serial=self.serial, autopair=True, remotepairing_fallback=True)
+            try:
+                rsd = await usb.aopen()
+                self._usb_tunnel = usb
+                self.rsd = rsd
+                self.transport = "usb"
+                return rsd
+            except (ConnectionFailedToUsbmuxdError, NoDeviceConnectedError, DeviceNotFoundError, UserspaceTunnelUnavailableError):
+                with suppress(Exception):
+                    await usb.aclose()
+            except BaseException:
+                with suppress(Exception):
+                    await usb.aclose()
+                raise
+
+        # 2. Pure LAN Wi-Fi userspace tunnel via RemotePairing (no usbmuxd, no root!)
+        return await self._open_wifi_tunnel()
+
+    async def _open_wifi_tunnel(self) -> RemoteServiceDiscoveryService:
+        alt_irks = _load_rp_alt_irks()
+        if not alt_irks or (self.serial and self.serial not in alt_irks):
+            raise WifiRemotePairingRequiredError(
+                "尚未完成 iPhone 无线隧道密钥配对：请短暂插线一次，点击「无线」→「一键开启 iPhone 无线连接」即可免线使用"
+            )
+
+        svcs = await asyncio.wait_for(
+            get_remote_pairing_tunnel_services(bonjour_timeout=4.5, udid=self.serial),
+            timeout=12.0,
+        )
+        if not svcs:
+            raise NoDeviceConnectedError(
+                "未在局域网发现已配对的 iPhone，请确认手机与电脑在同一 Wi-Fi 且屏幕已唤醒"
+            )
+
+        # Prefer IPv4 addresses first when available (often cleaner across local firewalls/VPN TUNs), then IPv6
+        svcs.sort(key=lambda s: 0 if (s.hostname and ":" not in str(s.hostname)) else 1)
+
+        async with _lifecycle_lock():
+            last_exc: Exception | None = None
+            for idx, provider in enumerate(svcs):
+                stack = AsyncExitStack()
+                tunnel_service.USE_USERSPACE_TUNNEL = True
+                try:
+                    stack.push_async_callback(provider.close)
+                    try:
+                        tunnel_result = await stack.enter_async_context(provider.start_tcp_tunnel())
+                    except InvalidServiceError:
+                        # Older iOS 17.0-17.3 fallback
+                        tunnel_result = await stack.enter_async_context(provider.start_quic_tunnel())
+
+                    tun = cast(UserspaceTun, tunnel_result.client.tun)
+                    tun.set_peer(tunnel_result.address)
+                    dial_plane = await stack.enter_async_context(
+                        UserspaceDialPlane(tun, tunnel_result.address)
+                    )
+                    rsd = RemoteServiceDiscoveryService(
+                        (tunnel_result.address, tunnel_result.port),
+                        open_connection=dial_plane.dial,
+                        auxiliary_metadata=tunnel_result.auxiliary_metadata,
+                    )
+                    stack.push_async_callback(rsd.close)
+                    await asyncio.wait_for(rsd.connect(), timeout=10.0)
+
+                    # Close remaining unused providers
+                    for extra in svcs[idx + 1 :]:
+                        with suppress(Exception):
+                            await extra.close()
+
+                    self._wifi_stack = stack
+                    self.rsd = rsd
+                    self.transport = "wifi"
+                    self._wifi_watcher = asyncio.create_task(
+                        self._watch_wifi_closed(tunnel_result.client),
+                        name=f"wifi-userspace-watcher-{tunnel_result.address}",
+                    )
+                    return rsd
+                except Exception as exc:
+                    last_exc = exc
+                    with suppress(Exception):
+                        await stack.aclose()
+                    tunnel_service.USE_USERSPACE_TUNNEL = False
+
+            if last_exc is not None:
+                raise last_exc
+            raise NoDeviceConnectedError("无法建立局域网 Wi-Fi 无线隧道")
+
+    async def _watch_wifi_closed(self, client: Any) -> None:
+        with suppress(Exception):
+            await client.wait_closed()
+        if self._wifi_stack is None:
+            return
+        with suppress(Exception):
+            await self.aclose()
+
+    async def aclose(self) -> None:
+        self.rsd = None
+        if self._usb_tunnel is not None:
+            usb, self._usb_tunnel = self._usb_tunnel, None
+            with suppress(Exception):
+                await usb.aclose()
+        if self._wifi_stack is not None:
+            async with _lifecycle_lock():
+                stack, self._wifi_stack = self._wifi_stack, None
+                watcher, self._wifi_watcher = self._wifi_watcher, None
+                if watcher is not None and watcher is not asyncio.current_task():
+                    watcher.cancel()
+                tunnel_service.USE_USERSPACE_TUNNEL = False
+                if stack is not None:
+                    with suppress(Exception):
+                        await stack.aclose()
 
 
 async def clear_location_once(serial: str | None = None) -> bool:
-    """One-shot clear for frozen fallback calls."""
-    tunnel = UserspaceRsdTunnel(serial=serial or None)
-    rsd = await asyncio.wait_for(tunnel.aopen(), timeout=12.0)
+    """One-shot clear over USB or Wi-Fi RemotePairing."""
+    tunnel = UniversalIosTunnel(serial=serial or None)
+    rsd = await asyncio.wait_for(tunnel.aopen(), timeout=16.0)
     try:
         async with DvtProvider(rsd) as dvt, LocationSimulation(dvt) as sim:
             await asyncio.wait_for(sim.clear(), timeout=6.0)
@@ -470,9 +801,9 @@ async def run_bridge() -> None:
 
         # state.mode == "active"
         emit({"event": "phase", "phase": "connecting"})
-        tunnel = UserspaceRsdTunnel(serial=state.serial or None)
+        tunnel = UniversalIosTunnel(serial=state.serial or None)
         try:
-            rsd = await asyncio.wait_for(tunnel.aopen(), timeout=15.0)
+            rsd = await asyncio.wait_for(tunnel.aopen(), timeout=18.0)
         except Exception as exc:
             if state.mode == "active" and not state.quit_requested:
                 code, detail = classify_ios_error(exc)
@@ -487,7 +818,7 @@ async def run_bridge() -> None:
                     if target is not None:
                         state.dirty = False
                         await asyncio.wait_for(sim.set(target[0], target[1]), timeout=6.0)
-                        emit({"event": "sent", "lat": target[0], "lon": target[1]})
+                        emit({"event": "sent", "lat": target[0], "lon": target[1], "transport": tunnel.transport})
                     if state.dirty or state.mode != "active" or state.quit_requested:
                         continue
                     await wait_woken(state, timeout=4.5)
@@ -508,10 +839,8 @@ async def run_bridge() -> None:
                 emit({"event": "phase", "phase": "retrying", "detail": detail, "error_code": code})
                 await wait_woken(state, timeout=2.8)
         finally:
-            try:
+            with suppress(Exception):
                 await asyncio.wait_for(tunnel.aclose(), timeout=4.0)
-            except Exception:
-                pass
 
 
 def _extract_serial(args: list[str]) -> str | None:
