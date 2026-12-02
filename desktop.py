@@ -831,7 +831,7 @@ def load_prefs(default_dark: bool) -> dict:
         "transport_mode": "run",
         "speed_kmh": 11.0,
         "loop_mode": "loop",
-        "snap_to_road": True,
+        "snap_to_road": False,
         "natural_variation": True,
         "lap_lane_offset": True,
         "occasional_pause": False,

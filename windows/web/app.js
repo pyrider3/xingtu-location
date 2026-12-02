@@ -854,7 +854,7 @@ const appState = {
   transportMode: "run",
   speedKmh: 11.0,
   loopMode: "loop",
-  snapToRoad: true,
+  snapToRoad: false,
   naturalVariation: true,
   lapLaneOffset: true,
   occasionalPause: false,
@@ -1901,7 +1901,7 @@ async function init() {
   setMapStyle(prefs.map_style || "amap_dark");
   setSearchProvider(prefs.search_provider || "cn", false);
 
-  appState.snapToRoad = prefs.snap_to_road !== false;
+  appState.snapToRoad = Boolean(prefs.snap_to_road);
   appState.naturalVariation = prefs.natural_variation !== false;
   appState.lapLaneOffset = prefs.lap_lane_offset !== false;
   appState.occasionalPause = Boolean(prefs.occasional_pause);

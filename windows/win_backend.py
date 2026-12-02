@@ -317,7 +317,7 @@ class StudioController:
             "transport_mode": "run",
             "speed_kmh": 11.0,
             "loop_mode": "loop",
-            "snap_to_road": True,
+            "snap_to_road": False,
             "natural_variation": True,
             "lap_lane_offset": True,
             "occasional_pause": False,
@@ -810,7 +810,7 @@ def create_server(controller: StudioController, port: int = 0) -> ThreadingHTTPS
                 elif path == "/api/route/set":
                     self._send_json(controller.set_route(
                         body.get("waypoints", []),
-                        bool(body.get("snap", True)),
+                        bool(body.get("snap", False)),
                         str(body.get("transport_mode", controller.prefs.get("transport_mode", "run"))),
                     ))
                 elif path == "/api/route/generate":
