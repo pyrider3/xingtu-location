@@ -24,6 +24,7 @@ from app import (
     disconnect_android_wifi,
     enable_android_wifi,
     enable_ios_wifi,
+    maybe_prompt_sponsor_after_run,
     open_android_dev_options,
     pair_ios_device,
     probe_devices,
@@ -841,6 +842,9 @@ def load_prefs(default_dark: bool) -> dict:
         "follow_runner": True,
         "terms_accepted_version": "",
         "onboarding_done": False,
+        "successful_runs": 0,
+        "last_sponsor_prompt_ts": 0.0,
+        "sponsor_prompt_disabled": False,
     }
     try:
         loaded = json.loads(PREFS_PATH.read_text(encoding="utf-8"))
@@ -883,7 +887,7 @@ class Window(Adw.ApplicationWindow):
         self.simulation = LocationSimulation(
             on_state_change=lambda: GLib.idle_add(self._on_sim_state),
             on_run_tick=lambda snap: GLib.idle_add(self._on_run_tick, snap),
-            on_auto_finish=lambda reason, cleared: GLib.idle_add(self._on_auto_finish, reason, cleared),
+            on_auto_finish=lambda snap, cleared: GLib.idle_add(self._on_auto_finish, snap, cleared),
         )
         self.history = load_history()
         self.search = PlaceSearch()
@@ -940,6 +944,12 @@ class Window(Adw.ApplicationWindow):
         self._terms_accept_btn: Gtk.Button | None = None
         self._terms_mandatory = False
         self._sponsor_window: Gtk.Window | None = None
+        self._sponsor_title_lbl: Gtk.Label | None = None
+        self._sponsor_sub_lbl: Gtk.Label | None = None
+        self._sponsor_terms_btn: Gtk.Button | None = None
+        self._sponsor_dont_ask_btn: Gtk.Button | None = None
+        self._sponsor_close_btn: Gtk.Button | None = None
+        self._pending_stop_run: tuple[RunSnapshot | None, bool] | None = None
         self.update_info: dict | None = None
         self.searching = False
         self.needs_restore = False
@@ -2497,19 +2507,51 @@ class Window(Adw.ApplicationWindow):
             self._on_close()
         return GLib.SOURCE_REMOVE
 
-    def _on_auto_finish(self, reason: str, cleared: bool) -> bool:
+    def _maybe_schedule_sponsor_prompt(self, snap: RunSnapshot | None, had_sent: bool, auto_finished: bool) -> None:
+        if snap is None or self.closing or self.close_requested:
+            return
+        show = maybe_prompt_sponsor_after_run(
+            self.prefs,
+            had_sent=had_sent,
+            covered_distance_m=snap.covered_distance_m,
+            elapsed_s=snap.elapsed_s,
+            auto_finished=auto_finished,
+        )
+        save_prefs(self.prefs)
+        if show:
+            ctx = {
+                "covered_distance_m": float(snap.covered_distance_m),
+                "elapsed_s": float(snap.elapsed_s),
+                "transport_mode": str(snap.transport_mode or self.transport_mode),
+            }
+            GLib.timeout_add(900, self._show_auto_sponsor_prompt, ctx)
+
+    def _show_auto_sponsor_prompt(self, ctx: dict) -> bool:
+        if self.closing or self.close_requested:
+            return GLib.SOURCE_REMOVE
+        for w in (self._terms_window, self._guide_window, self._wifi_window, self._update_window):
+            if w is not None and w.is_visible():
+                return GLib.SOURCE_REMOVE
+        self._open_sponsor_dialog(auto_context=ctx)
+        return GLib.SOURCE_REMOVE
+
+    def _on_auto_finish(self, snap: RunSnapshot, cleared: bool) -> bool:
         if self.closing:
             return GLib.SOURCE_REMOVE
+        had_sent = bool(self.simulation.run_had_sent)
         if cleared:
             self.needs_restore = False
         self.map.set_pin_pulsing(False)
         self.map.set_runner_state(False)
         self.map.set_route_editable(True)
+        reason = getattr(snap, "finish_reason", "") or (snap if isinstance(snap, str) else "已完成模拟路线")
         msg = f"{reason}，已自动停止并恢复真实定位" if cleared else f"{reason}，已自动停止模拟"
         self._message(msg, warn=False)
         self._update_controls()
         self._refresh_device_labels()
         self._update_context_hint()
+        if isinstance(snap, RunSnapshot):
+            self._maybe_schedule_sponsor_prompt(snap, had_sent=had_sent, auto_finished=True)
         return GLib.SOURCE_REMOVE
 
     def _toggle_pause_run(self, _btn) -> None:
@@ -2590,6 +2632,10 @@ class Window(Adw.ApplicationWindow):
     def _stop_simulation(self, _btn) -> None:
         if self.busy:
             return
+        if self.simulation.mode == "running":
+            self._pending_stop_run = (self.simulation.run_snapshot, bool(self.simulation.run_had_sent))
+        else:
+            self._pending_stop_run = None
         self.busy = True
         self._update_controls()
         self._message("正在停止模拟并恢复真实定位…")
@@ -2598,6 +2644,8 @@ class Window(Adw.ApplicationWindow):
     def _restored(self, cleared, error) -> bool:
         self.busy = False
         restored = bool(cleared) and error is None
+        pending_run = self._pending_stop_run
+        self._pending_stop_run = None
         if restored:
             self.needs_restore = False
         self.map.set_pin_pulsing(False)
@@ -2633,6 +2681,9 @@ class Window(Adw.ApplicationWindow):
         self._update_context_hint()
         if self.close_requested:
             self._on_close()
+        elif pending_run is not None:
+            snap, had_sent = pending_run
+            self._maybe_schedule_sponsor_prompt(snap, had_sent=had_sent, auto_finished=False)
         return GLib.SOURCE_REMOVE
 
     def _refresh_device(self) -> bool:
@@ -3575,7 +3626,7 @@ class Window(Adw.ApplicationWindow):
             self._terms_accept_btn.set_label("我已阅读并同意" if mandatory else "我已知晓")
         self._terms_window.present()
 
-    def _open_sponsor_dialog(self) -> None:
+    def _open_sponsor_dialog(self, auto_context: dict | None = None) -> None:
         if self._sponsor_window is None:
             win = Gtk.Window(title="请我们喝杯奶茶", transient_for=self, modal=True)
             win.add_css_class("xingtu-root")
@@ -3589,8 +3640,10 @@ class Window(Adw.ApplicationWindow):
             root.set_margin_bottom(16)
 
             header = vbox(2)
-            header.append(make_label("请我们喝杯奶茶 ☕", "brand-title"))
-            header.append(make_label("如果觉得星图定位做得还不错，欢迎微信赞赏支持一下", "muted-note", wrap=True))
+            self._sponsor_title_lbl = make_label("请我们喝杯奶茶 ☕", "brand-title")
+            self._sponsor_sub_lbl = make_label("如果觉得星图定位做得还不错，欢迎微信赞赏支持一下", "muted-note", wrap=True)
+            header.append(self._sponsor_title_lbl)
+            header.append(self._sponsor_sub_lbl)
             root.append(header)
 
             qr_card = vbox(8)
@@ -3627,7 +3680,21 @@ class Window(Adw.ApplicationWindow):
                 self._open_terms_dialog(mandatory=False)
 
             terms_btn.connect("clicked", _view_terms)
+            self._sponsor_terms_btn = terms_btn
             bottom.append(terms_btn)
+
+            dont_ask_btn = Gtk.Button(label="不再自动弹出")
+            dont_ask_btn.add_css_class("chip-btn")
+
+            def _dont_ask(_b) -> None:
+                self.prefs["sponsor_prompt_disabled"] = True
+                save_prefs(self.prefs)
+                win.set_visible(False)
+                self._message("已关闭自动赞赏提醒，随时可点击右上角 ☕ 支持我们")
+
+            dont_ask_btn.connect("clicked", _dont_ask)
+            self._sponsor_dont_ask_btn = dont_ask_btn
+            bottom.append(dont_ask_btn)
 
             sp = Gtk.Box()
             sp.set_hexpand(True)
@@ -3636,11 +3703,37 @@ class Window(Adw.ApplicationWindow):
             close_btn = Gtk.Button(label="关闭")
             close_btn.add_css_class("cta-tonal")
             close_btn.connect("clicked", lambda _: win.set_visible(False))
+            self._sponsor_close_btn = close_btn
             bottom.append(close_btn)
             root.append(bottom)
 
             win.set_child(root)
             self._sponsor_window = win
+
+        if auto_context:
+            dist = format_distance(float(auto_context.get("covered_distance_m") or 0.0))
+            verb = self._transport_verb(str(auto_context.get("transport_mode") or self.transport_mode))
+            if self._sponsor_title_lbl is not None:
+                self._sponsor_title_lbl.set_text(f"本次模拟{verb}已顺利完成 🎉")
+            if self._sponsor_sub_lbl is not None:
+                self._sponsor_sub_lbl.set_text(f"已完成 {dist} 模拟{verb}！如果觉得星图定位好用，欢迎请我们喝杯奶茶 ☕")
+            if self._sponsor_terms_btn is not None:
+                self._sponsor_terms_btn.set_visible(False)
+            if self._sponsor_dont_ask_btn is not None:
+                self._sponsor_dont_ask_btn.set_visible(True)
+            if self._sponsor_close_btn is not None:
+                self._sponsor_close_btn.set_label("下次再说")
+        else:
+            if self._sponsor_title_lbl is not None:
+                self._sponsor_title_lbl.set_text("请我们喝杯奶茶 ☕")
+            if self._sponsor_sub_lbl is not None:
+                self._sponsor_sub_lbl.set_text("如果觉得星图定位做得还不错，欢迎微信赞赏支持一下")
+            if self._sponsor_terms_btn is not None:
+                self._sponsor_terms_btn.set_visible(True)
+            if self._sponsor_dont_ask_btn is not None:
+                self._sponsor_dont_ask_btn.set_visible(False)
+            if self._sponsor_close_btn is not None:
+                self._sponsor_close_btn.set_label("关闭")
 
         self._sponsor_window.present()
 

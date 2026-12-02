@@ -1841,9 +1841,30 @@ function openTermsDialog(mandatory = false) {
   if (!dialog.open) dialog.showModal();
 }
 
-function openSponsorDialog() {
+function openSponsorDialog(autoContext = null) {
   const dialog = $("sponsor-dialog");
   if (!dialog) return;
+  if (autoContext && document.querySelector("dialog[open]")) return;
+  const titleEl = $("sponsor-dialog-title");
+  const subEl = $("sponsor-dialog-subtitle");
+  const termsBtn = $("sponsor-terms-btn");
+  const dontAskBtn = $("sponsor-dont-ask-btn");
+  const closeBtn = $("sponsor-close-btn");
+  if (autoContext) {
+    const dist = formatDistance(Number(autoContext.covered_distance_m || 0));
+    const verb = transportVerb(autoContext.transport_mode || appState.transportMode);
+    if (titleEl) titleEl.textContent = `本次模拟${verb}已顺利完成 🎉`;
+    if (subEl) subEl.textContent = `已完成 ${dist} 模拟${verb}！如果觉得星图定位好用，欢迎请我们喝杯奶茶 ☕`;
+    if (termsBtn) termsBtn.hidden = true;
+    if (dontAskBtn) dontAskBtn.hidden = false;
+    if (closeBtn) closeBtn.textContent = "下次再说";
+  } else {
+    if (titleEl) titleEl.textContent = "请我们喝杯奶茶 ☕";
+    if (subEl) subEl.textContent = "如果觉得星图定位做得还不错，欢迎微信赞赏支持一下";
+    if (termsBtn) termsBtn.hidden = false;
+    if (dontAskBtn) dontAskBtn.hidden = true;
+    if (closeBtn) closeBtn.textContent = "关闭";
+  }
   if (!dialog.open) dialog.showModal();
 }
 
@@ -1886,6 +1907,10 @@ async function pollState() {
     applyRunTelemetry(s.run_snapshot, s.completed_path, s.remaining_path);
     if (s.finish_notice) {
       showFeedback(s.finish_notice, false);
+    }
+    if (s.sponsor_prompt) {
+      const promptData = s.sponsor_prompt;
+      setTimeout(() => openSponsorDialog(promptData), 900);
     }
     updateControls();
     updateContextHint();
@@ -2432,10 +2457,17 @@ async function init() {
 
   // Sponsor / Buy Me a Coffee Modal wiring
   const sponsorDialog = $("sponsor-dialog");
-  $("sponsor-open-btn").onclick = () => openSponsorDialog();
+  $("sponsor-open-btn").onclick = () => openSponsorDialog(null);
   $("sponsor-close-x").onclick = () => closeTopLayer(sponsorDialog);
   $("sponsor-terms-btn").onclick = () => {
     closeTopLayer(sponsorDialog).then(() => openTermsDialog(false));
+  };
+  $("sponsor-dont-ask-btn").onclick = async () => {
+    try {
+      await api("/api/prefs", { sponsor_prompt_disabled: true });
+    } catch (e) {}
+    await closeTopLayer(sponsorDialog);
+    showFeedback("已关闭自动赞赏提醒，随时可点击右上角 ☕ 支持我们");
   };
   wireModalDialog(sponsorDialog);
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -438,6 +439,7 @@ class LocationSimulation:
         self._clear_event = threading.Event()
         self._clear_ok = False
         self._first_sent_event = threading.Event()
+        self.run_had_sent = False
         self._runner: RunnerPhysics | None = None
         self._closed = False
 
@@ -557,6 +559,8 @@ class LocationSimulation:
                     self.phase = "sending"
                     self.last_detail = str(msg.get("detail") or "")
                     self.last_error_code = ""
+                    if self.mode == "running":
+                        self.run_had_sent = True
                     self._first_sent_event.set()
                     self._notify_state()
             elif event == "cleared":
@@ -679,6 +683,7 @@ class LocationSimulation:
         )
         self._runner = runner
         self._run_cancel.clear()
+        self.run_had_sent = False
         if not same_channel:
             self._first_sent_event.clear()
         else:
@@ -855,9 +860,63 @@ class LocationSimulation:
         self._stop_worker_proc()
 
 
+SPONSOR_PROMPT_COOLDOWN_S = 86400.0  # At most once every 24 hours
+
+
+def maybe_prompt_sponsor_after_run(
+    prefs: dict[str, Any],
+    *,
+    had_sent: bool,
+    covered_distance_m: float,
+    elapsed_s: float,
+    auto_finished: bool,
+    now_ts: float | None = None,
+    rng: Any = None,
+) -> bool:
+    """Record a genuinely successful simulated run and occasionally recommend showing the sponsor dialog.
+
+    Rules to stay polite and non-intrusive:
+    - Requires at least one coordinate actually sent to the phone (`had_sent=True`).
+    - Requires meaningful progress (>=100m on auto-finished goal/route, or >=300m / >=60s on manual stop).
+    - Never prompts if the user opted out (`sponsor_prompt_disabled=True`).
+    - Never prompts more than once every 24 hours (`SPONSOR_PROMPT_COOLDOWN_S`).
+    - Skips the 1st run (clean onboarding), gently prompts on the 2nd successful run,
+      then occasionally (~35% chance or every 3rd run once cooldown passes).
+    """
+    if not had_sent:
+        return False
+    dist = float(covered_distance_m or 0.0)
+    dur = float(elapsed_s or 0.0)
+    qualified = (auto_finished and dist >= 100.0) or dist >= 300.0 or dur >= 60.0
+    if not qualified:
+        return False
+
+    count = int(prefs.get("successful_runs") or 0) + 1
+    prefs["successful_runs"] = count
+
+    if bool(prefs.get("sponsor_prompt_disabled")):
+        return False
+
+    now = time.time() if now_ts is None else float(now_ts)
+    last_ts = float(prefs.get("last_sponsor_prompt_ts") or 0.0)
+    if last_ts > 0.0 and (now - last_ts) < SPONSOR_PROMPT_COOLDOWN_S:
+        return False
+
+    if count <= 1:
+        return False
+
+    r_gen = rng if rng is not None else random
+    should_show = (count == 2) or (count % 3 == 0) or (r_gen.random() < 0.35)
+    if should_show:
+        prefs["last_sponsor_prompt_ts"] = now
+        return True
+    return False
+
+
 __all__ = [
     "APP_DIR",
     "ENV_PYTHON",
+    "SPONSOR_PROMPT_COOLDOWN_S",
     "TOOL",
     "WORKER_SCRIPT",
     "LocationSimulation",
@@ -866,6 +925,7 @@ __all__ = [
     "disconnect_android_wifi",
     "enable_android_wifi",
     "enable_ios_wifi",
+    "maybe_prompt_sponsor_after_run",
     "open_android_dev_options",
     "pair_ios_device",
     "probe_device",

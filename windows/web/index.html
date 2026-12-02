@@ -642,7 +642,7 @@
       <header class="guide-header">
         <div>
           <h1 id="sponsor-dialog-title" class="guide-title">请我们喝杯奶茶 ☕</h1>
-          <p class="muted-note guide-subtitle">如果觉得星图定位做得还不错，欢迎微信赞赏支持一下</p>
+          <p id="sponsor-dialog-subtitle" class="muted-note guide-subtitle">如果觉得星图定位做得还不错，欢迎微信赞赏支持一下</p>
         </div>
         <button id="sponsor-close-x" class="icon-btn" type="button" aria-label="关闭赞赏窗口" autofocus>
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
@@ -658,9 +658,12 @@
       </div>
 
       <footer class="guide-footer">
-        <button id="sponsor-terms-btn" class="chip-btn" type="button">查看使用条款</button>
+        <div class="step-actions" style="margin-top:0;">
+          <button id="sponsor-terms-btn" class="chip-btn" type="button">查看使用条款</button>
+          <button id="sponsor-dont-ask-btn" class="chip-btn" type="button" hidden>不再自动弹出</button>
+        </div>
         <form method="dialog">
-          <button class="cta-tonal compact-close" type="submit" value="close">关闭</button>
+          <button id="sponsor-close-btn" class="cta-tonal compact-close" type="submit" value="close">关闭</button>
         </form>
       </footer>
     </div>
