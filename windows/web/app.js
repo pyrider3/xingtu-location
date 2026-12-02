@@ -1851,13 +1851,12 @@ function openSponsorDialog(autoContext = null) {
   const dontAskBtn = $("sponsor-dont-ask-btn");
   const closeBtn = $("sponsor-close-btn");
   if (autoContext) {
-    const dist = formatDistance(Number(autoContext.covered_distance_m || 0));
     const verb = transportVerb(autoContext.transport_mode || appState.transportMode);
-    if (titleEl) titleEl.textContent = `本次模拟${verb}已顺利完成 🎉`;
-    if (subEl) subEl.textContent = `已完成 ${dist} 模拟${verb}！如果觉得星图定位好用，欢迎请我们喝杯奶茶 ☕`;
+    if (titleEl) titleEl.textContent = `已顺利模拟${verb} 1 公里 🎉`;
+    if (subEl) subEl.textContent = `后台仍在持续模拟${verb}，不会中断。如果觉得星图定位好用，欢迎请我们喝杯奶茶 ☕`;
     if (termsBtn) termsBtn.hidden = true;
     if (dontAskBtn) dontAskBtn.hidden = false;
-    if (closeBtn) closeBtn.textContent = "下次再说";
+    if (closeBtn) closeBtn.textContent = "继续模拟";
   } else {
     if (titleEl) titleEl.textContent = "请我们喝杯奶茶 ☕";
     if (subEl) subEl.textContent = "如果觉得星图定位做得还不错，欢迎微信赞赏支持一下";
@@ -1909,8 +1908,7 @@ async function pollState() {
       showFeedback(s.finish_notice, false);
     }
     if (s.sponsor_prompt) {
-      const promptData = s.sponsor_prompt;
-      setTimeout(() => openSponsorDialog(promptData), 900);
+      openSponsorDialog(s.sponsor_prompt);
     }
     updateControls();
     updateContextHint();

@@ -861,34 +861,27 @@ class LocationSimulation:
 
 
 SPONSOR_PROMPT_COOLDOWN_S = 86400.0  # At most once every 24 hours
+SPONSOR_TRIGGER_DISTANCE_M = 1000.0  # Trigger milestone: 1 km during an active run
 
 
-def maybe_prompt_sponsor_after_run(
+def maybe_prompt_sponsor_at_milestone(
     prefs: dict[str, Any],
     *,
     had_sent: bool,
     covered_distance_m: float,
-    elapsed_s: float,
-    auto_finished: bool,
     now_ts: float | None = None,
     rng: Any = None,
 ) -> bool:
-    """Record a genuinely successful simulated run and occasionally recommend showing the sponsor dialog.
+    """Record reaching the 1 km milestone during an active simulated run and occasionally trigger the sponsor dialog.
 
     Rules to stay polite and non-intrusive:
     - Requires at least one coordinate actually sent to the phone (`had_sent=True`).
-    - Requires meaningful progress (>=100m on auto-finished goal/route, or >=300m / >=60s on manual stop).
+    - Triggers once per run upon reaching >= 1000 m (`SPONSOR_TRIGGER_DISTANCE_M`) without interrupting the run.
     - Never prompts if the user opted out (`sponsor_prompt_disabled=True`).
     - Never prompts more than once every 24 hours (`SPONSOR_PROMPT_COOLDOWN_S`).
-    - Skips the 1st run (clean onboarding), gently prompts on the 2nd successful run,
-      then occasionally (~35% chance or every 3rd run once cooldown passes).
+    - Prompts on the 1st 1 km milestone, then occasionally (~35% chance or every 3rd milestone once cooldown passes).
     """
-    if not had_sent:
-        return False
-    dist = float(covered_distance_m or 0.0)
-    dur = float(elapsed_s or 0.0)
-    qualified = (auto_finished and dist >= 100.0) or dist >= 300.0 or dur >= 60.0
-    if not qualified:
+    if not had_sent or float(covered_distance_m or 0.0) < SPONSOR_TRIGGER_DISTANCE_M:
         return False
 
     count = int(prefs.get("successful_runs") or 0) + 1
@@ -902,21 +895,23 @@ def maybe_prompt_sponsor_after_run(
     if last_ts > 0.0 and (now - last_ts) < SPONSOR_PROMPT_COOLDOWN_S:
         return False
 
-    if count <= 1:
-        return False
-
     r_gen = rng if rng is not None else random
-    should_show = (count == 2) or (count % 3 == 0) or (r_gen.random() < 0.35)
+    should_show = (count == 1) or (count % 3 == 0) or (r_gen.random() < 0.35)
     if should_show:
         prefs["last_sponsor_prompt_ts"] = now
         return True
     return False
 
 
+# Backwards-compatible alias
+maybe_prompt_sponsor_after_run = maybe_prompt_sponsor_at_milestone
+
+
 __all__ = [
     "APP_DIR",
     "ENV_PYTHON",
     "SPONSOR_PROMPT_COOLDOWN_S",
+    "SPONSOR_TRIGGER_DISTANCE_M",
     "TOOL",
     "WORKER_SCRIPT",
     "LocationSimulation",
@@ -926,6 +921,7 @@ __all__ = [
     "enable_android_wifi",
     "enable_ios_wifi",
     "maybe_prompt_sponsor_after_run",
+    "maybe_prompt_sponsor_at_milestone",
     "open_android_dev_options",
     "pair_ios_device",
     "probe_device",

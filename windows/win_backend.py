@@ -30,11 +30,12 @@ if str(BASE_DIR) not in sys.path:
 
 from app import (  # noqa: E402
     LocationSimulation,
+    SPONSOR_TRIGGER_DISTANCE_M,
     connect_android_wifi,
     disconnect_android_wifi,
     enable_android_wifi,
     enable_ios_wifi,
-    maybe_prompt_sponsor_after_run,
+    maybe_prompt_sponsor_at_milestone,
     open_android_dev_options,
     pair_ios_device,
     probe_devices,
@@ -223,6 +224,7 @@ class StudioController:
         self.milestones: list[tuple[float, float, str]] = []
         self.last_run_snapshot: RunSnapshot | None = None
         self.pending_sponsor_prompt: dict[str, Any] | None = None
+        self._run_milestone_checked = False
         self.needs_restore = False
 
         self.selected_platform = "auto"
@@ -255,36 +257,34 @@ class StudioController:
         self.refresh_devices_now()
 
     def _on_run_tick(self, snap: RunSnapshot) -> None:
+        had_sent = bool(self.simulation.run_had_sent)
         with self.lock:
             self.last_run_snapshot = snap
+            if (
+                not self._run_milestone_checked
+                and had_sent
+                and snap.covered_distance_m >= SPONSOR_TRIGGER_DISTANCE_M
+            ):
+                self._run_milestone_checked = True
+                show = maybe_prompt_sponsor_at_milestone(
+                    self.prefs,
+                    had_sent=had_sent,
+                    covered_distance_m=snap.covered_distance_m,
+                )
+                self._save_prefs()
+                if show:
+                    self.pending_sponsor_prompt = {
+                        "covered_distance_m": float(snap.covered_distance_m),
+                        "elapsed_s": float(snap.elapsed_s),
+                        "transport_mode": str(snap.transport_mode or self.prefs.get("transport_mode", "run")),
+                        "successful_runs": int(self.prefs.get("successful_runs") or 0),
+                    }
 
-    def _record_completed_run(self, snap: RunSnapshot | None, had_sent: bool, auto_finished: bool) -> None:
-        if snap is None:
-            return
-        with self.lock:
-            show = maybe_prompt_sponsor_after_run(
-                self.prefs,
-                had_sent=had_sent,
-                covered_distance_m=snap.covered_distance_m,
-                elapsed_s=snap.elapsed_s,
-                auto_finished=auto_finished,
-            )
-            self._save_prefs()
-            if show:
-                self.pending_sponsor_prompt = {
-                    "covered_distance_m": float(snap.covered_distance_m),
-                    "elapsed_s": float(snap.elapsed_s),
-                    "transport_mode": str(snap.transport_mode or self.prefs.get("transport_mode", "run")),
-                    "successful_runs": int(self.prefs.get("successful_runs") or 0),
-                }
-
-    def _on_auto_finish(self, snap: RunSnapshot, cleared: bool) -> None:
-        had_sent = bool(self.simulation.run_had_sent)
+    def _on_auto_finish(self, _snap: RunSnapshot, cleared: bool) -> None:
         with self.lock:
             self.last_run_snapshot = None
             if cleared:
                 self.needs_restore = False
-        self._record_completed_run(snap, had_sent=had_sent, auto_finished=True)
 
     def _background_update_check(self) -> None:
         if self._stop_probe.wait(4.0):
@@ -613,6 +613,7 @@ class StudioController:
         )
         with self.lock:
             self.needs_restore = True
+            self._run_milestone_checked = False
             self.last_run_snapshot = snap
         return {"ok": True, "run_snapshot": asdict(snap)}
 
@@ -646,16 +647,12 @@ class StudioController:
         return {"ok": True}
 
     def stop_simulation(self) -> bool:
-        was_running = self.simulation.mode == "running"
-        had_sent = bool(self.simulation.run_had_sent)
-        snap = self.simulation.run_snapshot or self.last_run_snapshot
         cleared = self.simulation.restore()
         with self.lock:
             self.last_run_snapshot = None
+            self._run_milestone_checked = False
             if cleared:
                 self.needs_restore = False
-        if was_running:
-            self._record_completed_run(snap, had_sent=had_sent, auto_finished=False)
         return cleared
 
     def ios_pair(self, serial: str | None = None) -> dict[str, Any]:

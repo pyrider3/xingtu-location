@@ -20,11 +20,12 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 from app import (
     APP_DIR,
     LocationSimulation,
+    SPONSOR_TRIGGER_DISTANCE_M,
     connect_android_wifi,
     disconnect_android_wifi,
     enable_android_wifi,
     enable_ios_wifi,
-    maybe_prompt_sponsor_after_run,
+    maybe_prompt_sponsor_at_milestone,
     open_android_dev_options,
     pair_ios_device,
     probe_devices,
@@ -949,7 +950,7 @@ class Window(Adw.ApplicationWindow):
         self._sponsor_terms_btn: Gtk.Button | None = None
         self._sponsor_dont_ask_btn: Gtk.Button | None = None
         self._sponsor_close_btn: Gtk.Button | None = None
-        self._pending_stop_run: tuple[RunSnapshot | None, bool] | None = None
+        self._run_milestone_checked = False
         self.update_info: dict | None = None
         self.searching = False
         self.needs_restore = False
@@ -2495,6 +2496,7 @@ class Window(Adw.ApplicationWindow):
             self._message(f"无法启动模拟{self._transport_verb()}：{error}", warn=True)
         else:
             self.needs_restore = True
+            self._run_milestone_checked = False
             self.map.set_pin_pulsing(False)
             self.map.set_route_editable(False)
             if snap is not None:
@@ -2507,15 +2509,17 @@ class Window(Adw.ApplicationWindow):
             self._on_close()
         return GLib.SOURCE_REMOVE
 
-    def _maybe_schedule_sponsor_prompt(self, snap: RunSnapshot | None, had_sent: bool, auto_finished: bool) -> None:
-        if snap is None or self.closing or self.close_requested:
+    def _check_run_1km_sponsor(self, snap: RunSnapshot) -> None:
+        if self._run_milestone_checked or self.closing or self.close_requested:
             return
-        show = maybe_prompt_sponsor_after_run(
+        had_sent = bool(self.simulation.run_had_sent)
+        if not had_sent or snap.covered_distance_m < SPONSOR_TRIGGER_DISTANCE_M:
+            return
+        self._run_milestone_checked = True
+        show = maybe_prompt_sponsor_at_milestone(
             self.prefs,
             had_sent=had_sent,
             covered_distance_m=snap.covered_distance_m,
-            elapsed_s=snap.elapsed_s,
-            auto_finished=auto_finished,
         )
         save_prefs(self.prefs)
         if show:
@@ -2524,21 +2528,14 @@ class Window(Adw.ApplicationWindow):
                 "elapsed_s": float(snap.elapsed_s),
                 "transport_mode": str(snap.transport_mode or self.transport_mode),
             }
-            GLib.timeout_add(900, self._show_auto_sponsor_prompt, ctx)
-
-    def _show_auto_sponsor_prompt(self, ctx: dict) -> bool:
-        if self.closing or self.close_requested:
-            return GLib.SOURCE_REMOVE
-        for w in (self._terms_window, self._guide_window, self._wifi_window, self._update_window):
-            if w is not None and w.is_visible():
-                return GLib.SOURCE_REMOVE
-        self._open_sponsor_dialog(auto_context=ctx)
-        return GLib.SOURCE_REMOVE
+            for w in (self._terms_window, self._guide_window, self._wifi_window, self._update_window):
+                if w is not None and w.is_visible():
+                    return
+            self._open_sponsor_dialog(auto_context=ctx)
 
     def _on_auto_finish(self, snap: RunSnapshot, cleared: bool) -> bool:
         if self.closing:
             return GLib.SOURCE_REMOVE
-        had_sent = bool(self.simulation.run_had_sent)
         if cleared:
             self.needs_restore = False
         self.map.set_pin_pulsing(False)
@@ -2550,8 +2547,6 @@ class Window(Adw.ApplicationWindow):
         self._update_controls()
         self._refresh_device_labels()
         self._update_context_hint()
-        if isinstance(snap, RunSnapshot):
-            self._maybe_schedule_sponsor_prompt(snap, had_sent=had_sent, auto_finished=True)
         return GLib.SOURCE_REMOVE
 
     def _toggle_pause_run(self, _btn) -> None:
@@ -2566,6 +2561,7 @@ class Window(Adw.ApplicationWindow):
     def _on_run_tick(self, snap: RunSnapshot) -> bool:
         if not self.closing and self.simulation.mode == "running":
             self._apply_run_snapshot(snap)
+            self._check_run_1km_sponsor(snap)
         return GLib.SOURCE_REMOVE
 
     def _apply_run_snapshot(self, snap: RunSnapshot) -> None:
@@ -2632,10 +2628,7 @@ class Window(Adw.ApplicationWindow):
     def _stop_simulation(self, _btn) -> None:
         if self.busy:
             return
-        if self.simulation.mode == "running":
-            self._pending_stop_run = (self.simulation.run_snapshot, bool(self.simulation.run_had_sent))
-        else:
-            self._pending_stop_run = None
+        self._run_milestone_checked = False
         self.busy = True
         self._update_controls()
         self._message("正在停止模拟并恢复真实定位…")
@@ -2644,8 +2637,6 @@ class Window(Adw.ApplicationWindow):
     def _restored(self, cleared, error) -> bool:
         self.busy = False
         restored = bool(cleared) and error is None
-        pending_run = self._pending_stop_run
-        self._pending_stop_run = None
         if restored:
             self.needs_restore = False
         self.map.set_pin_pulsing(False)
@@ -2681,9 +2672,6 @@ class Window(Adw.ApplicationWindow):
         self._update_context_hint()
         if self.close_requested:
             self._on_close()
-        elif pending_run is not None:
-            snap, had_sent = pending_run
-            self._maybe_schedule_sponsor_prompt(snap, had_sent=had_sent, auto_finished=False)
         return GLib.SOURCE_REMOVE
 
     def _refresh_device(self) -> bool:
@@ -3711,18 +3699,17 @@ class Window(Adw.ApplicationWindow):
             self._sponsor_window = win
 
         if auto_context:
-            dist = format_distance(float(auto_context.get("covered_distance_m") or 0.0))
             verb = self._transport_verb(str(auto_context.get("transport_mode") or self.transport_mode))
             if self._sponsor_title_lbl is not None:
-                self._sponsor_title_lbl.set_text(f"本次模拟{verb}已顺利完成 🎉")
+                self._sponsor_title_lbl.set_text(f"已顺利模拟{verb} 1 公里 🎉")
             if self._sponsor_sub_lbl is not None:
-                self._sponsor_sub_lbl.set_text(f"已完成 {dist} 模拟{verb}！如果觉得星图定位好用，欢迎请我们喝杯奶茶 ☕")
+                self._sponsor_sub_lbl.set_text(f"后台仍在持续模拟{verb}，不会中断。如果觉得星图定位好用，欢迎请我们喝杯奶茶 ☕")
             if self._sponsor_terms_btn is not None:
                 self._sponsor_terms_btn.set_visible(False)
             if self._sponsor_dont_ask_btn is not None:
                 self._sponsor_dont_ask_btn.set_visible(True)
             if self._sponsor_close_btn is not None:
-                self._sponsor_close_btn.set_label("下次再说")
+                self._sponsor_close_btn.set_label("继续模拟")
         else:
             if self._sponsor_title_lbl is not None:
                 self._sponsor_title_lbl.set_text("请我们喝杯奶茶 ☕")
