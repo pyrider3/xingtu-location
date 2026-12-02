@@ -7,13 +7,16 @@ from contextlib import AsyncExitStack, suppress
 import json
 import sys
 import threading
+import time
 from typing import Any, cast
 
 from pymobiledevice3 import usbmux
 from pymobiledevice3.bonjour import iter_browse_remotepairing
 from pymobiledevice3.exceptions import (
+    AlreadyMountedError,
     AmfiError,
     ConnectionFailedToUsbmuxdError,
+    ConnectionTerminatedError,
     DeveloperModeIsNotEnabledError,
     DeviceNotFoundError,
     InvalidServiceError,
@@ -45,6 +48,8 @@ from pymobiledevice3.remote.userspace_tunnel import (
 from pymobiledevice3.services.amfi import AmfiService
 from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
 from pymobiledevice3.services.dvt.instruments.location_simulation import LocationSimulation
+from pymobiledevice3.services.mobile_image_mounter import auto_mount
+from pymobiledevice3.services.simulate_location import DtSimulateLocation
 
 
 for _s in (sys.stdout, sys.stderr, sys.stdin):
@@ -64,6 +69,24 @@ def emit(payload: dict[str, Any]) -> None:
 
 class WifiRemotePairingRequiredError(RuntimeError):
     """Raised when an iPhone is reachable on Wi-Fi but lacks a RemotePairing tunnel record."""
+
+
+class DdiMountError(RuntimeError):
+    """Raised when downloading or mounting the iOS Developer Disk Image fails."""
+
+
+class Ios17EarlyTunnelError(RuntimeError):
+    """Raised on iOS 17.0-17.3 USB when CoreDeviceProxy is absent and Wi-Fi RemotePairing is unpaired."""
+
+
+def _parse_ios_version(ver: str) -> tuple[int, int]:
+    parts = [p for p in str(ver or "").strip().split(".") if p]
+    try:
+        major = int(parts[0]) if len(parts) >= 1 else 0
+        minor = int(parts[1]) if len(parts) >= 2 else 0
+        return major, minor
+    except ValueError:
+        return 0, 0
 
 
 def _load_rp_alt_irks() -> dict[str, bytes]:
@@ -92,12 +115,14 @@ def _purge_stale_rp_records(udid: str) -> None:
 
 def classify_ios_error(exc: BaseException | str) -> tuple[str, str]:
     """Translate raw pymobiledevice3 exceptions into (error_code, Chinese hint)."""
-    if isinstance(exc, WifiRemotePairingRequiredError):
+    if isinstance(exc, DdiMountError):
+        return ("ddi_error", str(exc))
+    if isinstance(exc, (WifiRemotePairingRequiredError, Ios17EarlyTunnelError)):
         return ("ios_wifi_needs_rp_pair", str(exc))
     if isinstance(exc, ConnectionFailedToUsbmuxdError):
         return (
             "driver_missing",
-            "未检测到 Apple USB 驱动服务，请先在 Microsoft Store 安装 Apple Devices 或 iTunes",
+            "未检测到 Apple USB 驱动服务，请点击「一键联网安装 Apple 驱动」或在 Microsoft Store 安装 Apple Devices",
         )
     if isinstance(exc, (NoDeviceConnectedError, DeviceNotFoundError)):
         raw = str(exc)
@@ -106,20 +131,37 @@ def classify_ios_error(exc: BaseException | str) -> tuple[str, str]:
         return ("disconnected", "未检测到 iPhone，请检查数据线连接或确认手机与电脑在同一 Wi-Fi")
     if isinstance(exc, (PasswordRequiredError, PasscodeRequiredError)):
         return ("device_locked", "请先解锁 iPhone（输入锁屏密码）后再试")
-    if isinstance(exc, (NotPairedError, NotTrustedError, PairingDialogResponsePendingError, UserDeniedPairingError)):
+    if isinstance(exc, UserDeniedPairingError):
+        return ("needs_trust", "你在 iPhone 上点击了「不信任」：请重新插拔数据线，在弹窗中点击「信任」并输入锁屏密码")
+    if isinstance(exc, (NotPairedError, NotTrustedError, PairingDialogResponsePendingError)):
         return ("needs_trust", "请在 iPhone 屏幕弹窗中点击「信任此电脑」并输入锁屏密码")
     if isinstance(exc, DeveloperModeIsNotEnabledError):
         return (
             "dev_mode_off",
             "iPhone 尚未开启「开发者模式」：请先点击「一键显示开发者模式」，再前往 设置 → 隐私与安全性 → 开发者模式 开启并重启",
         )
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return (
+            "ios_error",
+            "连接 iPhone 响应超时：请确认手机已解锁，若刚点击「信任」请等待 3 秒或重新插拔数据线后重试",
+        )
 
     raw = str(exc) or type(exc).__name__
     low = raw.lower()
-    if "developer mode" in low or "developermode" in low or isinstance(exc, InvalidServiceError):
+    if "developer mode" in low or "developermode" in low:
         return (
             "dev_mode_off",
             "iPhone 尚未开启「开发者模式」：请点击「一键显示开发者模式」并按新手引导开启后重启手机",
+        )
+    if isinstance(exc, InvalidServiceError):
+        if "dtservicehub" in low or "simulatelocation" in low:
+            return (
+                "ddi_error",
+                "iPhone 开发者定位服务未启动：请确认已开启「开发者模式」，且电脑可联网以首次自动挂载 iOS 开发者镜像",
+            )
+        return (
+            "dev_mode_off",
+            "iPhone 尚未开启「开发者模式」或开发者镜像未挂载：请先开启「开发者模式」并保持电脑联网重试",
         )
     if "password" in low or "passcode" in low or "locked" in low:
         return ("device_locked", "请先解锁 iPhone 屏幕并输入锁屏密码")
@@ -128,10 +170,10 @@ def classify_ios_error(exc: BaseException | str) -> tuple[str, str]:
     if "usbmux" in low:
         return (
             "driver_missing",
-            "Apple USB 服务未运行，请安装并打开 Apple Devices 或 iTunes",
+            "Apple USB 服务未运行，请点击「一键联网安装 Apple 驱动」",
         )
-    if "personalized" in low or "developer disk" in low or "ddi" in low:
-        return ("ddi_error", "挂载 iOS 开发者镜像失败，请确认电脑网络通畅且手机已开启开发者模式")
+    if "personalized" in low or "developer disk" in low or "ddi" in low or "cryptex" in low or "tss" in low:
+        return ("ddi_error", f"挂载 iOS 开发者镜像失败（请确认电脑能访问 GitHub 与 Apple 服务器且已开开发者模式）：{raw}")
     return ("ios_error", raw)
 
 
@@ -241,7 +283,76 @@ async def _probe_wifi_ios(base: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-async def probe_usbmux_device() -> dict[str, Any]:
+async def _pair_lockdown_with_passcode_wait(
+    serial: str | None = None,
+    total_timeout: float = 45.0,
+) -> Any:
+    """Pair with an attached USB iPhone, surviving the iOS 16-27 passcode screen and USB re-enumeration."""
+    deadline = time.monotonic() + max(8.0, float(total_timeout))
+    last_exc: Exception | None = None
+    ld: Any = None
+
+    while time.monotonic() < deadline:
+        remaining = max(1.5, deadline - time.monotonic())
+        if ld is None:
+            try:
+                ld = await asyncio.wait_for(
+                    create_using_usbmux(serial=serial or None, autopair=False),
+                    timeout=min(6.0, remaining),
+                )
+            except (ConnectionFailedToUsbmuxdError, NoDeviceConnectedError, DeviceNotFoundError):
+                raise
+            except (PasswordRequiredError, PasscodeRequiredError) as exc:
+                last_exc = exc
+                await asyncio.sleep(1.0)
+                continue
+            except (ConnectionResetError, ConnectionTerminatedError, BrokenPipeError, OSError, asyncio.TimeoutError) as exc:
+                last_exc = exc
+                await asyncio.sleep(1.0)
+                continue
+
+        if getattr(ld, "paired", False):
+            return ld
+
+        try:
+            await asyncio.wait_for(ld.pair(timeout=min(4.0, remaining)), timeout=min(8.0, remaining + 2.0))
+            if await asyncio.wait_for(ld.validate_pairing(), timeout=6.0):
+                return ld
+        except UserDeniedPairingError:
+            with suppress(Exception):
+                await asyncio.wait_for(ld.close(), timeout=1.5)
+            raise
+        except (PairingDialogResponsePendingError, PasswordRequiredError, PasscodeRequiredError) as exc:
+            # User hasn't tapped Trust yet OR just tapped Trust and is typing their 6-digit passcode!
+            last_exc = exc
+            await asyncio.sleep(0.9)
+            # Re-check whether AMDS/usbmuxd saved a valid pair record in the background
+            with suppress(Exception):
+                if await asyncio.wait_for(ld.validate_pairing(), timeout=3.0):
+                    return ld
+            continue
+        except (ConnectionResetError, ConnectionTerminatedError, BrokenPipeError, OSError, asyncio.TimeoutError) as exc:
+            # USB-C iPhones (e.g. iPhone 15 Pro) often re-enumerate right after tapping Trust
+            last_exc = exc
+            with suppress(Exception):
+                await asyncio.wait_for(ld.close(), timeout=1.5)
+            ld = None
+            await asyncio.sleep(1.1)
+            continue
+        except Exception:
+            with suppress(Exception):
+                await asyncio.wait_for(ld.close(), timeout=1.5)
+            raise
+
+    if ld is not None:
+        with suppress(Exception):
+            await asyncio.wait_for(ld.close(), timeout=1.5)
+    if isinstance(last_exc, (PasswordRequiredError, PasscodeRequiredError)):
+        raise last_exc
+    raise PairingDialogResponsePendingError("等待 iPhone 点击「信任」或输入锁屏密码超时")
+
+
+async def probe_usbmux_device(preferred_serial: str | None = None) -> dict[str, Any]:
     """Probe connected iPhone via USB (usbmuxd) first, then LAN Wi-Fi (pure-Python mDNS)."""
     base: dict[str, Any] = {
         "connected": False,
@@ -273,6 +384,11 @@ async def probe_usbmux_device() -> dict[str, Any]:
     usb_devices = [d for d in devices if getattr(d, "is_usb", True)]
     if usb_devices:
         dev = usb_devices[0]
+        if preferred_serial:
+            for cand in usb_devices:
+                if str(getattr(cand, "serial", "") or "") == preferred_serial:
+                    dev = cand
+                    break
         serial = str(getattr(dev, "serial", "") or "")
         base["connected"] = True
         base["connection_type"] = "usb"
@@ -282,12 +398,12 @@ async def probe_usbmux_device() -> dict[str, Any]:
         try:
             ld = await asyncio.wait_for(
                 create_using_usbmux(serial=serial, autopair=False),
-                timeout=3.5,
+                timeout=6.0,
             )
         except (NotPairedError, NotTrustedError, PairingDialogResponsePendingError, UserDeniedPairingError):
             base["needs_trust"] = True
             base["status_code"] = "needs_trust"
-            base["hint"] = "请在 iPhone 屏幕点击「信任此电脑」并输入锁屏密码"
+            base["hint"] = "请在 iPhone 屏幕点击「信任此电脑」并输入锁屏密码（若未弹窗请点「触发信任弹窗」）"
             return base
         except (PasswordRequiredError, PasscodeRequiredError):
             base["status_code"] = "device_locked"
@@ -303,12 +419,12 @@ async def probe_usbmux_device() -> dict[str, Any]:
             vals = getattr(ld, "all_values", {}) or {}
             base["name"] = str(vals.get("DeviceName") or getattr(ld, "display_name", "") or "iPhone")
             base["ios_version"] = str(vals.get("ProductVersion") or getattr(ld, "product_version", "") or "")
-            base["paired"] = bool(getattr(ld, "paired", True))
+            base["paired"] = bool(getattr(ld, "paired", False))
 
             if not base["paired"]:
                 base["needs_trust"] = True
                 base["status_code"] = "needs_trust"
-                base["hint"] = "请在 iPhone 屏幕点击「信任此电脑」并输入锁屏密码"
+                base["hint"] = "请在 iPhone 屏幕点击「信任此电脑」并输入锁屏密码（若刚点过信任请点「触发信任弹窗」完成授权）"
                 return base
 
             has_dev = False
@@ -320,12 +436,16 @@ async def probe_usbmux_device() -> dict[str, Any]:
 
             if has_dev:
                 try:
-                    dev_enabled = bool(await asyncio.wait_for(ld.get_developer_mode_status(), timeout=2.5))
+                    dev_enabled = bool(await asyncio.wait_for(ld.get_developer_mode_status(), timeout=3.0))
                     base["dev_mode_enabled"] = dev_enabled
                     if not dev_enabled:
                         base["status_code"] = "dev_mode_off"
                         base["hint"] = "iPhone 尚未开启「开发者模式」，点击上方「一键显示开发者模式」按引导开启"
                         return base
+                except (PasswordRequiredError, PasscodeRequiredError):
+                    base["status_code"] = "device_locked"
+                    base["hint"] = "请先解锁 iPhone 屏幕（输入锁屏密码）"
+                    return base
                 except Exception:
                     base["dev_mode_enabled"] = None
             else:
@@ -352,22 +472,19 @@ async def probe_usbmux_device() -> dict[str, Any]:
     if usbmux_down and sys.platform == "win32":
         base["driver_missing"] = True
         base["status_code"] = "driver_missing"
-        base["hint"] = "请安装 Microsoft Store 版 Apple Devices 或 iTunes（安卓无需此驱动）"
+        base["hint"] = "请点击「一键联网安装 Apple 驱动」（安卓无需此驱动）"
     return base
 
 
 async def pair_ios_device(serial: str | None = None) -> dict[str, Any]:
-    """Trigger the iOS 'Trust This Computer' pairing prompt and wait for confirmation."""
+    """Trigger the iOS 'Trust This Computer' pairing prompt, survive passcode entry, and auto-reveal Developer Mode if off."""
     try:
-        ld = await asyncio.wait_for(
-            create_using_usbmux(serial=serial or None, autopair=True, pair_timeout=25.0),
-            timeout=28.0,
-        )
-    except asyncio.TimeoutError:
+        ld = await _pair_lockdown_with_passcode_wait(serial=serial or None, total_timeout=45.0)
+    except (asyncio.TimeoutError, PairingDialogResponsePendingError):
         return {
             "ok": False,
             "status_code": "needs_trust",
-            "message": "等待信任超时：请先解锁 iPhone，重新插拔数据线并在弹窗点击「信任」",
+            "message": "等待信任或输入密码超时：请保持 iPhone 屏幕解锁，重新插拔数据线并在弹窗点击「信任」后输入锁屏密码",
         }
     except Exception as exc:
         code, msg = classify_ios_error(exc)
@@ -377,10 +494,16 @@ async def pair_ios_device(serial: str | None = None) -> dict[str, Any]:
         name = str((getattr(ld, "all_values", {}) or {}).get("DeviceName") or "iPhone")
         has_dev = False
         dev_enabled = True
+        revealed = False
         try:
             has_dev = bool(ld.has_developer_mode)
             if has_dev:
-                dev_enabled = bool(await asyncio.wait_for(ld.get_developer_mode_status(), timeout=2.5))
+                dev_enabled = bool(await asyncio.wait_for(ld.get_developer_mode_status(), timeout=3.0))
+                if not dev_enabled:
+                    with suppress(Exception):
+                        amfi = AmfiService(ld)
+                        await asyncio.wait_for(amfi.reveal_developer_mode_option_in_ui(), timeout=8.0)
+                        revealed = True
         except Exception:
             pass
     finally:
@@ -388,12 +511,24 @@ async def pair_ios_device(serial: str | None = None) -> dict[str, Any]:
             await asyncio.wait_for(ld.close(), timeout=1.5)
 
     if has_dev and not dev_enabled:
+        if revealed:
+            return {
+                "ok": True,
+                "paired": True,
+                "dev_mode_enabled": False,
+                "revealed": True,
+                "status_code": "dev_mode_off",
+                "message": (
+                    f"已成功信任 {name}，并已在手机设置中自动显示「开发者模式」！\n"
+                    "请打开手机：设置 → 隐私与安全性 → 拉到最底部「开发者模式」→ 打开开关并重启，重启后输入密码确认「打开」即可使用。"
+                ),
+            }
         return {
             "ok": True,
             "paired": True,
             "dev_mode_enabled": False,
             "status_code": "dev_mode_off",
-            "message": f"已信任 {name}！下一步请点击「一键显示开发者模式」并在手机设置中开启。",
+            "message": f"已信任 {name}！下一步请点击「一键显示开发者模式」并在手机设置中开启并重启。",
         }
     return {
         "ok": True,
@@ -407,15 +542,12 @@ async def pair_ios_device(serial: str | None = None) -> dict[str, Any]:
 async def reveal_ios_developer_mode(serial: str | None = None) -> dict[str, Any]:
     """Use AMFI lockdown service to unhide Settings -> Privacy & Security -> Developer Mode on iOS 16+."""
     try:
-        ld = await asyncio.wait_for(
-            create_using_usbmux(serial=serial or None, autopair=True, pair_timeout=20.0),
-            timeout=23.0,
-        )
-    except asyncio.TimeoutError:
+        ld = await _pair_lockdown_with_passcode_wait(serial=serial or None, total_timeout=35.0)
+    except (asyncio.TimeoutError, PairingDialogResponsePendingError):
         return {
             "ok": False,
             "status_code": "needs_trust",
-            "message": "等待手机信任超时：请先解锁 iPhone 并点击「信任此电脑」，然后再点此按钮",
+            "message": "等待手机信任超时：请先解锁 iPhone 并点击「信任此电脑」及输入密码，然后再点此按钮",
         }
     except Exception as exc:
         code, msg = classify_ios_error(exc)
@@ -479,14 +611,11 @@ async def reveal_ios_developer_mode(serial: str | None = None) -> dict[str, Any]
 async def enable_ios_wifi(serial: str | None = None) -> dict[str, Any]:
     """Enable Wi-Fi sync AND bootstrap the promptless RemotePairing tunnel record over USB."""
     try:
-        ld = await asyncio.wait_for(
-            create_using_usbmux(serial=serial or None, autopair=True, pair_timeout=20.0),
-            timeout=23.0,
-        )
-    except asyncio.TimeoutError:
+        ld = await _pair_lockdown_with_passcode_wait(serial=serial or None, total_timeout=35.0)
+    except (asyncio.TimeoutError, PairingDialogResponsePendingError):
         return {
             "ok": False,
-            "message": "等待信任超时：请先用数据线连接并解锁 iPhone，点击信任后再开启无线连接。",
+            "message": "等待信任超时：请先用数据线连接并解锁 iPhone，点击信任并输入密码后再开启无线连接。",
         }
     except (ConnectionFailedToUsbmuxdError, NoDeviceConnectedError, DeviceNotFoundError):
         return {
@@ -562,16 +691,60 @@ async def enable_ios_wifi(serial: str | None = None) -> dict[str, Any]:
             await asyncio.wait_for(ld.close(), timeout=1.5)
 
 
+async def ensure_rsd_ddi_mounted(
+    rsd: RemoteServiceDiscoveryService,
+    on_status: Any = None,
+) -> bool:
+    """Verify com.apple.instruments.dtservicehub exists on RSD; if missing, auto-mount Personalized/Cryptex DDI.
+
+    Returns True when a new DDI was mounted (caller should reopen RSD to refresh peer_info services).
+    """
+    services = (getattr(rsd, "peer_info", None) or {}).get("Services", {}) or {}
+    if DvtProvider.RSD_SERVICE_NAME in services:
+        return False
+
+    # Distinguish Developer Mode OFF vs missing Developer Disk Image (DDI)
+    has_dev = False
+    try:
+        has_dev = bool(rsd.has_developer_mode)
+    except Exception:
+        has_dev = True
+    if has_dev:
+        try:
+            dev_ok = bool(await asyncio.wait_for(rsd.get_developer_mode_status(), timeout=3.5))
+            if not dev_ok:
+                raise DeveloperModeIsNotEnabledError()
+        except DeveloperModeIsNotEnabledError:
+            raise
+        except Exception:
+            pass
+
+    if callable(on_status):
+        on_status("首次使用此 iPhone，正在自动下载并挂载 iOS 开发者镜像（仅首次需要，约 10–30 秒）…")
+    try:
+        await asyncio.wait_for(auto_mount(rsd), timeout=95.0)
+        return True
+    except AlreadyMountedError:
+        return False
+    except DeveloperModeIsNotEnabledError:
+        raise
+    except Exception as exc:
+        raise DdiMountError(
+            f"自动下载/挂载 iOS 开发者镜像失败（首次使用新 iPhone 需联网访问 GitHub 与 Apple 签名服务器，请检查网络或代理后重试）：{exc}"
+        ) from exc
+
+
 class UniversalIosTunnel:
-    """Root-free userspace RSD tunnel supporting BOTH USB (CoreDeviceProxy) and LAN Wi-Fi (RemotePairing)."""
+    """Root-free userspace RSD tunnel supporting USB (CoreDeviceProxy), LAN Wi-Fi (RemotePairing), and legacy iOS < 17."""
 
     def __init__(self, serial: str | None = None) -> None:
         self.serial = serial or None
         self._usb_tunnel: UserspaceRsdTunnel | None = None
         self._wifi_stack: AsyncExitStack | None = None
         self._wifi_watcher: asyncio.Task[None] | None = None
+        self.legacy_lockdown: Any = None
         self.rsd: RemoteServiceDiscoveryService | None = None
-        self.transport: str = "none"  # "usb" | "wifi"
+        self.transport: str = "none"  # "usb" | "wifi" | "usb_legacy"
 
     async def _has_usb_device(self) -> bool:
         try:
@@ -585,20 +758,96 @@ class UniversalIosTunnel:
             return True
         return any(str(getattr(d, "serial", "")) == self.serial for d in usb_devs)
 
-    async def aopen(self) -> RemoteServiceDiscoveryService:
+    async def _precheck_usb_lockdown(self) -> tuple[str, Any | None]:
+        """Validate pairing & Developer Mode over USB before opening a tunnel.
+
+        Returns (ios_version, legacy_lockdown_if_ios_lt_17_else_None).
+        """
+        ld = await asyncio.wait_for(
+            create_using_usbmux(serial=self.serial, autopair=False),
+            timeout=6.0,
+        )
+        try:
+            if not getattr(ld, "paired", False):
+                raise NotPairedError()
+            vals = getattr(ld, "all_values", {}) or {}
+            ios_ver = str(vals.get("ProductVersion") or getattr(ld, "product_version", "") or "")
+            has_dev = False
+            try:
+                has_dev = bool(ld.has_developer_mode)
+            except Exception:
+                has_dev = False
+            if has_dev:
+                try:
+                    dev_ok = bool(await asyncio.wait_for(ld.get_developer_mode_status(), timeout=3.0))
+                    if not dev_ok:
+                        raise DeveloperModeIsNotEnabledError()
+                except (DeveloperModeIsNotEnabledError, PasswordRequiredError, PasscodeRequiredError):
+                    raise
+                except Exception:
+                    pass
+            major, _minor = _parse_ios_version(ios_ver)
+            if 0 < major < 17:
+                # Keep lockdown open for direct legacy DtSimulateLocation on iOS 15/16
+                return ios_ver, ld
+        except BaseException:
+            with suppress(Exception):
+                await asyncio.wait_for(ld.close(), timeout=1.5)
+            raise
+        with suppress(Exception):
+            await asyncio.wait_for(ld.close(), timeout=1.5)
+        return ios_ver, None
+
+    async def aopen(self, on_status: Any = None) -> RemoteServiceDiscoveryService | None:
         if self.rsd is not None:
             return self.rsd
+        if self.legacy_lockdown is not None:
+            return None
 
         # 1. Prefer USB if physically connected
         if await self._has_usb_device():
-            usb = UserspaceRsdTunnel(serial=self.serial, autopair=True, remotepairing_fallback=True)
+            ios_ver, legacy_ld = await self._precheck_usb_lockdown()
+            if legacy_ld is not None:
+                if callable(on_status):
+                    on_status("检测到 iOS 16 及以下系统，正在检查开发者镜像…")
+                try:
+                    await asyncio.wait_for(auto_mount(legacy_ld), timeout=75.0)
+                except AlreadyMountedError:
+                    pass
+                except DeveloperModeIsNotEnabledError:
+                    with suppress(Exception):
+                        await asyncio.wait_for(legacy_ld.close(), timeout=1.5)
+                    raise
+                except Exception as exc:
+                    with suppress(Exception):
+                        await asyncio.wait_for(legacy_ld.close(), timeout=1.5)
+                    raise DdiMountError(
+                        f"自动挂载 iOS {ios_ver} 开发者镜像失败（请确认电脑网络可访问 GitHub）：{exc}"
+                    ) from exc
+                self.legacy_lockdown = legacy_ld
+                self.transport = "usb_legacy"
+                return None
+
+            usb = UserspaceRsdTunnel(serial=self.serial, autopair=False, remotepairing_fallback=True)
             try:
                 rsd = await usb.aopen()
                 self._usb_tunnel = usb
                 self.rsd = rsd
                 self.transport = "usb"
                 return rsd
-            except (ConnectionFailedToUsbmuxdError, NoDeviceConnectedError, DeviceNotFoundError, UserspaceTunnelUnavailableError):
+            except UserspaceTunnelUnavailableError as exc:
+                with suppress(Exception):
+                    await usb.aclose()
+                major, minor = _parse_ios_version(ios_ver)
+                if major == 17 and minor < 4:
+                    # Try Wi-Fi RemotePairing if already paired; otherwise explain clearly
+                    alt_irks = _load_rp_alt_irks()
+                    if not alt_irks or (self.serial and self.serial not in alt_irks):
+                        raise Ios17EarlyTunnelError(
+                            f"当前 iPhone 为 iOS {ios_ver}（17.0–17.3），USB 免管理员隧道需 iOS 17.4+。"
+                            "请点击右上角「无线」完成一次无线密钥配对后使用，或将系统升级至 iOS 17.4 及以上。"
+                        ) from exc
+            except (ConnectionFailedToUsbmuxdError, NoDeviceConnectedError, DeviceNotFoundError):
                 with suppress(Exception):
                     await usb.aclose()
             except BaseException:
@@ -687,6 +936,10 @@ class UniversalIosTunnel:
 
     async def aclose(self) -> None:
         self.rsd = None
+        if self.legacy_lockdown is not None:
+            ld, self.legacy_lockdown = self.legacy_lockdown, None
+            with suppress(Exception):
+                await asyncio.wait_for(ld.close(), timeout=1.5)
         if self._usb_tunnel is not None:
             usb, self._usb_tunnel = self._usb_tunnel, None
             with suppress(Exception):
@@ -704,10 +957,14 @@ class UniversalIosTunnel:
 
 
 async def clear_location_once(serial: str | None = None) -> bool:
-    """One-shot clear over USB or Wi-Fi RemotePairing."""
+    """One-shot clear over USB (iOS 17+ or legacy < 17) or Wi-Fi RemotePairing."""
     tunnel = UniversalIosTunnel(serial=serial or None)
-    rsd = await asyncio.wait_for(tunnel.aopen(), timeout=16.0)
+    rsd = await asyncio.wait_for(tunnel.aopen(), timeout=20.0)
     try:
+        if tunnel.legacy_lockdown is not None:
+            await asyncio.wait_for(DtSimulateLocation(tunnel.legacy_lockdown).clear(), timeout=6.0)
+            return True
+        assert rsd is not None
         async with DvtProvider(rsd) as dvt, LocationSimulation(dvt) as sim:
             await asyncio.wait_for(sim.clear(), timeout=6.0)
             return True
@@ -783,6 +1040,9 @@ async def run_bridge() -> None:
     start_stdin_reader(state)
     emit({"event": "ready"})
 
+    def _emit_connecting(msg: str) -> None:
+        emit({"event": "phase", "phase": "connecting", "detail": msg})
+
     while not state.quit_requested:
         if state.mode == "idle":
             await wait_woken(state)
@@ -800,10 +1060,10 @@ async def run_bridge() -> None:
             continue
 
         # state.mode == "active"
-        emit({"event": "phase", "phase": "connecting"})
+        emit({"event": "phase", "phase": "connecting", "detail": "正在建立 iOS 开发者定位隧道…"})
         tunnel = UniversalIosTunnel(serial=state.serial or None)
         try:
-            rsd = await asyncio.wait_for(tunnel.aopen(), timeout=18.0)
+            rsd = await asyncio.wait_for(tunnel.aopen(on_status=_emit_connecting), timeout=100.0)
         except Exception as exc:
             if state.mode == "active" and not state.quit_requested:
                 code, detail = classify_ios_error(exc)
@@ -812,6 +1072,41 @@ async def run_bridge() -> None:
             continue
 
         try:
+            # Legacy iOS < 17.0 path (direct USB lockdown)
+            if tunnel.legacy_lockdown is not None:
+                legacy_sim = DtSimulateLocation(tunnel.legacy_lockdown)
+                while state.mode == "active" and not state.quit_requested:
+                    target = state.desired
+                    if target is not None:
+                        state.dirty = False
+                        await asyncio.wait_for(legacy_sim.set(target[0], target[1]), timeout=6.0)
+                        emit({"event": "sent", "lat": target[0], "lon": target[1], "transport": tunnel.transport})
+                    if state.dirty or state.mode != "active" or state.quit_requested:
+                        continue
+                    await wait_woken(state, timeout=4.5)
+
+                if state.mode == "clearing":
+                    ok = False
+                    detail = ""
+                    try:
+                        await asyncio.wait_for(legacy_sim.clear(), timeout=6.0)
+                        ok = True
+                    except Exception as exc:
+                        _, detail = classify_ios_error(exc)
+                    state.mode = "idle"
+                    emit({"event": "cleared", "ok": ok, "detail": detail})
+                continue
+
+            assert rsd is not None
+            # Brand-new iPhones (e.g. iPhone 15 Pro) need Personalized/Cryptex DDI mounted before DvtProvider works!
+            mounted_now = await ensure_rsd_ddi_mounted(rsd, on_status=_emit_connecting)
+            if mounted_now:
+                _emit_connecting("开发者镜像已挂载，正在刷新 iOS 开发者通道…")
+                await asyncio.wait_for(tunnel.aclose(), timeout=4.0)
+                await asyncio.sleep(0.6)
+                rsd = await asyncio.wait_for(tunnel.aopen(on_status=_emit_connecting), timeout=20.0)
+                assert rsd is not None
+
             async with DvtProvider(rsd) as dvt, LocationSimulation(dvt) as sim:
                 while state.mode == "active" and not state.quit_requested:
                     target = state.desired
@@ -854,7 +1149,7 @@ def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     serial = _extract_serial(args)
     if "--probe-once" in args:
-        info = asyncio.run(probe_usbmux_device())
+        info = asyncio.run(probe_usbmux_device(preferred_serial=serial))
         emit(info)
         return 0
     if "--pair-ios" in args:

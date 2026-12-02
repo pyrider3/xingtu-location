@@ -2726,12 +2726,30 @@ class Window(Adw.ApplicationWindow):
                 ("查看步骤", "chip-btn", lambda _: self._open_setup_guide("ios")),
             ]
         elif code in ("needs_trust", "device_locked"):
-            key = "needs_trust"
-            title = "请解锁 iPhone 并点击「信任此电脑」"
-            desc = "首次连接需在手机屏幕确认信任并输入锁屏密码。"
+            key = code
+            title = "请先解锁 iPhone 屏幕" if code == "device_locked" else "请解锁 iPhone 并点击「信任此电脑」"
+            desc = "已自动发送信任请求：请在手机屏幕点「信任」并输入锁屏密码；若未弹窗或无反应点下方重试。"
             actions = [
-                ("触发信任弹窗", "cta-primary", lambda _: self._run_helper_action(lambda: pair_ios_device(serial), "正在触发 iPhone 信任弹窗，请在手机屏幕点击信任…")),
+                ("触发信任弹窗", "cta-primary", lambda _: self._run_helper_action(lambda: pair_ios_device(serial), "正在等待 iPhone 信任并输入锁屏密码（最长 45 秒）…")),
                 ("查看步骤", "chip-btn", lambda _: self._open_setup_guide("ios")),
+            ]
+        elif code == "ddi_error":
+            detail = self.simulation.last_detail or str(info.get("hint") or "")
+            key = f"ddi_error:{detail}"
+            title = "首次挂载 iOS 开发者镜像失败（需联网）"
+            desc = detail or "全新 iPhone 首次使用需自动下载开发者镜像并经 Apple 签名，请确保电脑网络通畅后重试。"
+            actions = [
+                ("刷新检测", "cta-primary", lambda _: self._refresh_device()),
+                ("查看步骤", "chip-btn", lambda _: self._open_setup_guide("ios")),
+            ]
+        elif code == "ios_error":
+            detail = self.simulation.last_detail or str(info.get("hint") or "")
+            key = f"ios_error:{detail}"
+            title = "连接 iPhone 响应异常"
+            desc = detail or "请解锁屏幕，若刚点击「信任」请等待 3 秒后点下方重试或重新插拔数据线。"
+            actions = [
+                ("重新触发信任", "cta-primary", lambda _: self._run_helper_action(lambda: pair_ios_device(serial), "正在重新与 iPhone 配对信任…")),
+                ("刷新检测", "chip-btn", lambda _: self._refresh_device()),
             ]
         elif code == "android_unauthorized":
             key = "android_unauthorized"
@@ -2740,6 +2758,13 @@ class Window(Adw.ApplicationWindow):
             actions = [
                 ("刷新检测", "chip-btn", lambda _: self._refresh_device()),
                 ("安卓步骤", "chip-btn", lambda _: self._open_setup_guide("android")),
+            ]
+        elif code == "android_location_off":
+            key = "android_location_off"
+            title = "安卓手机「位置信息（定位服务）」开关未开启"
+            desc = "请下拉手机控制中心打开「位置信息 / GPS」总开关后重试。"
+            actions = [
+                ("刷新检测", "cta-primary", lambda _: self._refresh_device()),
             ]
         elif code == "ios_wifi_needs_rp_pair":
             key = "ios_wifi_needs_rp_pair"
@@ -2750,13 +2775,23 @@ class Window(Adw.ApplicationWindow):
                 ("打开无线配对", "cta-primary", lambda _: self._open_wifi_dialog()),
             ]
         elif code == "android_need_mock_app":
-            key = "android_need_mock_app"
-            title = "需要配置安卓模拟位置权限"
-            desc = "点击下方按钮安装或授权「星图定位助手」，如系统拦截会自动在手机打开开发者选项。"
-            actions = [
-                ("一键配置助手", "cta-primary", lambda _: self._run_helper_action(lambda: setup_android_device(serial), "正在配置安卓定位助手…")),
-                ("打开开发者选项", "chip-btn", lambda _: self._run_helper_action(lambda: open_android_dev_options(serial), "正在手机上打开开发者选项…")),
-            ]
+            installed = bool(active.get("helper_installed"))
+            oem = str(active.get("oem_family") or "")
+            detail = self.simulation.last_detail or str(info.get("hint") or "")
+            key = f"android_need_mock_app:{oem}:{int(installed)}:{detail}"
+            title = "请在手机开发者选项选中「星图定位助手」" if installed else "需要安装并授权「星图定位助手」"
+            desc = detail or "小米 HyperOS / vivo OriginOS 等国产系统需安装并在「开发者选项 → 选择模拟位置信息应用」选中「星图定位助手」。"
+            actions = (
+                [
+                    ("打开开发者选项", "cta-primary", lambda _: self._run_helper_action(lambda: open_android_dev_options(serial), "正在手机上打开开发者选项…")),
+                    ("重新安装/授权助手", "chip-btn", lambda _: self._run_helper_action(lambda: setup_android_device(serial), "正在重新配置安卓定位助手…")),
+                ]
+                if installed
+                else [
+                    ("一键配置助手", "cta-primary", lambda _: self._run_helper_action(lambda: setup_android_device(serial), "正在配置安卓定位助手…")),
+                    ("打开开发者选项", "chip-btn", lambda _: self._run_helper_action(lambda: open_android_dev_options(serial), "正在手机上打开开发者选项…")),
+                ]
+            )
 
         if not key:
             self._setup_banner_key = ""
@@ -2831,18 +2866,26 @@ class Window(Adw.ApplicationWindow):
         verb = self._transport_verb()
         if phase == "connecting":
             self.status_dot.add_css_class("retrying")
-            self.device_sub.set_text("正在建立 Android 模拟定位通道…" if is_and_sim else "正在建立 iOS 开发者定位隧道…")
+            self.device_sub.set_text(
+                self.simulation.last_detail
+                or ("正在建立 Android 模拟定位通道…" if is_and_sim else "正在建立 iOS 开发者定位隧道…")
+            )
         elif phase == "retrying":
             self.status_dot.add_css_class("retrying")
             self.device_sub.set_text(self.simulation.last_detail or "连接中断，正在自动重连…")
         elif phase == "sending":
+            detail = self.simulation.last_detail
             if mode == "running":
                 self.status_dot.add_css_class("running")
-                self.device_sub.set_text(f"模拟{verb}同步中 · 实时每秒更新")
+                self.device_sub.set_text(f"模拟{verb}同步中 · {detail}" if detail else f"模拟{verb}同步中 · 实时每秒更新")
             else:
                 self.status_dot.add_css_class("connected")
-                self.device_sub.set_text("模拟定位维持中 · 自动保活")
-        elif status_code in ("dev_mode_off", "needs_trust", "device_locked", "ios_wifi_needs_rp_pair", "android_unauthorized", "android_need_mock_app"):
+                self.device_sub.set_text(f"模拟定位维持中 · {detail}" if detail else "模拟定位维持中 · 自动保活")
+        elif status_code in (
+            "dev_mode_off", "needs_trust", "device_locked", "ddi_error", "ios_error",
+            "ios_wifi_needs_rp_pair", "android_unauthorized", "android_need_mock_app",
+            "android_location_off", "android_error",
+        ):
             self.status_dot.add_css_class("retrying")
             self.device_sub.set_text(hint)
         elif self.connected:
@@ -2906,10 +2949,12 @@ class Window(Adw.ApplicationWindow):
             self._guide_and_pills.append(self._make_diag_pill(f"✓ 已接入 {and_dev.get('name') or 'Android'}", "ok"))
             if and_dev.get("helper_mock_allowed"):
                 self._guide_and_pills.append(self._make_diag_pill("✓ 星图定位助手已授权", "ok"))
-            elif and_dev.get("supports_cmd_location"):
-                self._guide_and_pills.append(self._make_diag_pill("✓ 支持免安装直连 / 可装助手", "ok"))
+            elif and_dev.get("status_code") == "ready" and and_dev.get("mock_mode") == "cmd_location":
+                self._guide_and_pills.append(self._make_diag_pill("✓ 原生直连已就绪", "ok"))
+            elif and_dev.get("helper_installed"):
+                self._guide_and_pills.append(self._make_diag_pill("✗ 已装助手，待在开发者选项选中", "warn"))
             else:
-                self._guide_and_pills.append(self._make_diag_pill("✗ 需配置模拟位置应用", "warn"))
+                self._guide_and_pills.append(self._make_diag_pill("✗ 需安装并授权星图定位助手", "warn"))
 
         any_ready = bool(self.connected and str(self.device_info.get("status_code") or "") == "ready")
         if self._guide_ready_lbl is not None:
@@ -3066,8 +3111,8 @@ class Window(Adw.ApplicationWindow):
                 "用数据线连接电脑（USB 模式选文件传输），勾选「一律允许」并点击允许。",
             ))
             and_page.append(self._make_step_card(
-                "4", "配置模拟位置权限（一键完成）",
-                "Android 12+ 原生系统支持免安装直连；国产 ROM 或旧版安卓点击下方一键安装配置「星图定位助手」，如系统拦截会自动在手机打开开发者选项，在「选择模拟位置信息应用」中选中「星图定位助手」即可。",
+                "4", "一键安装并授权「星图定位助手」（小米 / vivo 必做）",
+                "小米 HyperOS 需在开发者选项开启「USB 安装」；vivo / OPPO 请在手机弹窗点「继续安装」。安装后如系统未自动授权，会自动在手机打开开发者选项，在「选择模拟位置信息应用」中选中「星图定位助手」并允许后台无限制运行即可。",
                 highlight=True,
                 actions=[
                     ("一键配置安卓定位助手", "cta-primary", lambda _: self._run_helper_action(setup_android_device, "正在配置安卓模拟位置权限…", in_guide=True)),

@@ -96,59 +96,99 @@ def _resolve_env_python() -> Path | None:
 ENV_PYTHON = _resolve_env_python()
 TOOL = _resolve_tool()
 
+_IOS_ACTION_LOCK = threading.Lock()
+_IOS_ACTION_ACTIVE = 0
+_LAST_IOS_PROBE: dict[str, Any] | None = None
+_AUTO_PAIR_LOCK = threading.Lock()
+_AUTO_PAIR_TRIED: set[str] = set()
+_AUTO_PAIR_RUNNING: set[str] = set()
+
+
+def _trigger_auto_pair_once(serial: str) -> None:
+    """Kick off a one-shot background Lockdown Pair handshake when a brand-new unpaired USB iPhone plugs in."""
+    if not serial:
+        return
+    with _AUTO_PAIR_LOCK:
+        if serial in _AUTO_PAIR_TRIED or serial in _AUTO_PAIR_RUNNING:
+            return
+        _AUTO_PAIR_TRIED.add(serial)
+        _AUTO_PAIR_RUNNING.add(serial)
+
+    def _worker() -> None:
+        try:
+            pair_ios_device(serial)
+        except Exception:
+            pass
+        finally:
+            with _AUTO_PAIR_LOCK:
+                _AUTO_PAIR_RUNNING.discard(serial)
+
+    threading.Thread(target=_worker, daemon=True, name=f"ios-auto-pair-{serial[:8]}").start()
+
 
 def _run_ios_helper(flag: str, serial: str | None = None, timeout: float = 30.0) -> dict[str, Any]:
     """Execute one-shot iOS helper command in-process (when pymobiledevice3 present) or via env python."""
+    global _IOS_ACTION_ACTIVE
+    is_interactive = flag in ("--pair-ios", "--reveal-dev-mode", "--enable-wifi")
+    if is_interactive:
+        with _IOS_ACTION_LOCK:
+            _IOS_ACTION_ACTIVE += 1
     try:
-        import ios_worker as _iw
+        try:
+            import ios_worker as _iw
 
-        if flag == "--probe-once":
-            return asyncio.run(_iw.probe_usbmux_device())
-        if flag == "--pair-ios":
-            return asyncio.run(_iw.pair_ios_device(serial))
-        if flag == "--reveal-dev-mode":
-            return asyncio.run(_iw.reveal_ios_developer_mode(serial))
-        if flag == "--enable-wifi":
-            return asyncio.run(_iw.enable_ios_wifi(serial))
-    except ImportError:
-        pass
-    except Exception as exc:
-        return {"ok": False, "message": str(exc)}
+            if flag == "--probe-once":
+                return asyncio.run(_iw.probe_usbmux_device(preferred_serial=serial))
+            if flag == "--pair-ios":
+                return asyncio.run(_iw.pair_ios_device(serial))
+            if flag == "--reveal-dev-mode":
+                return asyncio.run(_iw.reveal_ios_developer_mode(serial))
+            if flag == "--enable-wifi":
+                return asyncio.run(_iw.enable_ios_wifi(serial))
+        except ImportError:
+            pass
+        except Exception as exc:
+            return {"ok": False, "message": str(exc)}
 
-    cmd: list[str]
-    if getattr(sys, "frozen", False):
-        cmd = [sys.executable, "--ios-worker", flag]
-    else:
-        env_python = _resolve_env_python()
-        if env_python is None or not IOS_WORKER_SCRIPT.is_file():
-            return {"ok": False, "message": "未找到 pymobiledevice3 运行环境，请确认已安装依赖"}
-        cmd = [str(env_python), str(IOS_WORKER_SCRIPT), flag]
-    if serial:
-        cmd.append(f"--serial={serial}")
+        cmd: list[str]
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "--ios-worker", flag]
+        else:
+            env_python = _resolve_env_python()
+            if env_python is None or not IOS_WORKER_SCRIPT.is_file():
+                return {"ok": False, "message": "未找到 pymobiledevice3 运行环境，请确认已安装依赖"}
+            cmd = [str(env_python), str(IOS_WORKER_SCRIPT), flag]
+        if serial:
+            cmd.append(f"--serial={serial}")
 
-    try:
-        res = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            **_subprocess_kwargs(),
-        )
-        lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
-        if lines:
-            return json.loads(lines[-1])
-        err = res.stderr.strip() or "iOS 助手无返回结果"
-        return {"ok": False, "message": err}
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "message": "操作超时，请确认 iPhone 已解锁并连接数据线后重试"}
-    except Exception as exc:
-        return {"ok": False, "message": str(exc)}
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                **_subprocess_kwargs(),
+            )
+            lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+            if lines:
+                return json.loads(lines[-1])
+            err = res.stderr.strip() or "iOS 助手无返回结果"
+            return {"ok": False, "message": err}
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "message": "操作超时，请确认 iPhone 已解锁并连接数据线后重试"}
+        except Exception as exc:
+            return {"ok": False, "message": str(exc)}
+    finally:
+        if is_interactive:
+            with _IOS_ACTION_LOCK:
+                _IOS_ACTION_ACTIVE = max(0, _IOS_ACTION_ACTIVE - 1)
 
 
-def probe_ios_device() -> dict[str, Any]:
+def probe_ios_device(preferred_serial: str = "") -> dict[str, Any]:
     """Probe connected iPhone with full pairing and Developer Mode diagnostics."""
+    global _LAST_IOS_PROBE
     empty: dict[str, Any] = {
         "connected": False,
         "platform": "ios",
@@ -164,6 +204,28 @@ def probe_ios_device() -> dict[str, Any]:
         "hint": "请用数据线连接 iPhone 并解锁屏幕",
     }
 
+    # Avoid hammering lockdownd concurrently while an interactive Trust / AMFI / Wi-Fi pairing handshake is active
+    with _IOS_ACTION_LOCK:
+        if _IOS_ACTION_ACTIVE > 0 and _LAST_IOS_PROBE is not None:
+            cached = dict(_LAST_IOS_PROBE)
+            if cached.get("status_code") == "needs_trust":
+                cached["hint"] = "已向 iPhone 发送信任请求，请在手机屏幕点「信任」并输入锁屏密码…"
+            return cached
+
+    def _finalize(res: dict[str, Any]) -> dict[str, Any]:
+        global _LAST_IOS_PROBE
+        _LAST_IOS_PROBE = dict(res)
+        ser = str(res.get("serial") or "")
+        if not res.get("connected"):
+            with _AUTO_PAIR_LOCK:
+                _AUTO_PAIR_TRIED.clear()
+        elif res.get("connection_type") == "usb" and res.get("status_code") == "needs_trust" and ser:
+            _trigger_auto_pair_once(ser)
+        elif res.get("paired") and ser:
+            with _AUTO_PAIR_LOCK:
+                _AUTO_PAIR_TRIED.discard(ser)
+        return res
+
     # On Linux with idevice_id, check USB (-l) quickly; if no USB iPhone, fall through to ios_worker mDNS Wi-Fi probe!
     idevice_id = shutil.which("idevice_id")
     if idevice_id and not getattr(sys, "frozen", False):
@@ -178,12 +240,13 @@ def probe_ios_device() -> dict[str, Any]:
             udids = [line.strip() for line in res_usb.stdout.splitlines() if line.strip()]
             if udids:
                 # A USB iPhone IS attached — get rich Developer Mode status via ios_worker if available
-                rich = _run_ios_helper("--probe-once", timeout=7.5)
+                rich = _run_ios_helper("--probe-once", serial=preferred_serial or None, timeout=9.0)
                 if isinstance(rich, dict) and rich.get("connected"):
-                    return rich
-                udid = udids[0]
+                    return _finalize(rich)
+                udid = preferred_serial if preferred_serial in udids else udids[0]
                 name = "iPhone"
                 ios_ver = ""
+                paired = False
                 ideviceinfo = shutil.which("ideviceinfo")
                 if ideviceinfo:
                     try:
@@ -192,16 +255,30 @@ def probe_ios_device() -> dict[str, Any]:
                             info_args + ["-k", "DeviceName"],
                             capture_output=True, text=True, timeout=3, **_subprocess_kwargs(),
                         )
-                        if n.stdout.strip():
+                        if n.returncode == 0 and n.stdout.strip():
                             name = n.stdout.strip()
+                            paired = True
                         v = subprocess.run(
                             info_args + ["-k", "ProductVersion"],
                             capture_output=True, text=True, timeout=3, **_subprocess_kwargs(),
                         )
-                        ios_ver = v.stdout.strip()
+                        if v.returncode == 0:
+                            ios_ver = v.stdout.strip()
                     except (OSError, subprocess.TimeoutExpired):
                         pass
-                return {
+                if not paired:
+                    return _finalize({
+                        **empty,
+                        "connected": True,
+                        "connection_type": "usb",
+                        "serial": udid,
+                        "name": name,
+                        "paired": False,
+                        "needs_trust": True,
+                        "status_code": "needs_trust",
+                        "hint": "请在 iPhone 屏幕点击「信任此电脑」并输入锁屏密码",
+                    })
+                return _finalize({
                     **empty,
                     "connected": True,
                     "connection_type": "usb",
@@ -211,23 +288,23 @@ def probe_ios_device() -> dict[str, Any]:
                     "paired": True,
                     "status_code": "ready",
                     "hint": f"{'iOS ' + ios_ver + ' · ' if ios_ver else ''}USB 就绪 · 点击开始即可模拟",
-                }
+                })
         except (OSError, subprocess.TimeoutExpired):
             pass
 
-    rich = _run_ios_helper("--probe-once", timeout=8.5)
+    rich = _run_ios_helper("--probe-once", serial=preferred_serial or None, timeout=9.5)
     if isinstance(rich, dict) and "connected" in rich:
-        return rich
-    return empty
+        return _finalize(rich)
+    return _finalize(empty)
 
 
 def probe_devices(preferred_platform: str = "auto", preferred_serial: str = "") -> dict[str, Any]:
     """Probe both iOS (USB + LAN Wi-Fi mDNS) and Android (ADB USB + Wi-Fi) devices in parallel."""
     with ThreadPoolExecutor(max_workers=2) as pool:
-        f_ios = pool.submit(probe_ios_device)
+        f_ios = pool.submit(probe_ios_device, preferred_serial)
         f_and = pool.submit(probe_android_devices)
         try:
-            ios_info = f_ios.result(timeout=10.0)
+            ios_info = f_ios.result(timeout=11.0)
         except Exception:
             ios_info = {"connected": False, "driver_missing": False}
         try:
@@ -300,15 +377,15 @@ def probe_devices(preferred_platform: str = "auto", preferred_serial: str = "") 
 
 
 def pair_ios_device(serial: str | None = None) -> dict[str, Any]:
-    return _run_ios_helper("--pair-ios", serial=serial, timeout=30.0)
+    return _run_ios_helper("--pair-ios", serial=serial, timeout=52.0)
 
 
 def reveal_ios_developer_mode(serial: str | None = None) -> dict[str, Any]:
-    return _run_ios_helper("--reveal-dev-mode", serial=serial, timeout=28.0)
+    return _run_ios_helper("--reveal-dev-mode", serial=serial, timeout=42.0)
 
 
 def enable_ios_wifi(serial: str | None = None) -> dict[str, Any]:
-    return _run_ios_helper("--enable-wifi", serial=serial, timeout=28.0)
+    return _run_ios_helper("--enable-wifi", serial=serial, timeout=42.0)
 
 
 def probe_device_detail() -> tuple[bool, str, bool]:
@@ -478,7 +555,7 @@ class LocationSimulation:
             elif event == "sent":
                 if self.mode != "idle" and self.active_platform == platform:
                     self.phase = "sending"
-                    self.last_detail = ""
+                    self.last_detail = str(msg.get("detail") or "")
                     self.last_error_code = ""
                     self._first_sent_event.set()
                     self._notify_state()

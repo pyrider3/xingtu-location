@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -14,12 +15,62 @@ from pathlib import Path
 from typing import Any
 
 HELPER_PACKAGE = "com.xingtu.mockhelper"
+HELPER_ACTIVITY = f"{HELPER_PACKAGE}/.MainActivity"
 HELPER_SERVICE = f"{HELPER_PACKAGE}/.MockLocationService"
-HELPER_MIN_VERSION_CODE = 2
+HELPER_MIN_VERSION_CODE = 3
 HELPER_PORT = 19876
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 _PROP_CACHE: dict[str, dict[str, Any]] = {}
+
+_STRICT_OEM_MAP: dict[str, str] = {
+    "xiaomi": "xiaomi",
+    "redmi": "xiaomi",
+    "poco": "xiaomi",
+    "blackshark": "xiaomi",
+    "vivo": "vivo",
+    "iqoo": "vivo",
+    "oppo": "oppo",
+    "oneplus": "oppo",
+    "realme": "oppo",
+    "huawei": "huawei",
+    "honor": "huawei",
+    "meizu": "meizu",
+    "nubia": "nubia",
+    "zte": "nubia",
+}
+
+
+def detect_oem_family(brand: str = "", manufacturer: str = "") -> str:
+    """Return canonical Chinese OEM family ('xiaomi', 'vivo', 'oppo', 'huawei', ...) or '' for stock/AOSP."""
+    for raw in (brand, manufacturer):
+        low = str(raw or "").strip().lower()
+        if not low:
+            continue
+        if low in _STRICT_OEM_MAP:
+            return _STRICT_OEM_MAP[low]
+        for key, fam in _STRICT_OEM_MAP.items():
+            if key in low:
+                return fam
+    return ""
+
+
+def _has_cmd_error(text: str) -> bool:
+    low = (text or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "exception",
+            "securityexception",
+            "illegalargument",
+            "permission denied",
+            "not allowed",
+            "error:",
+            "unknown command",
+            "does not exist",
+            "failed",
+        )
+    )
 
 
 def _base_dirs() -> list[Path]:
@@ -118,7 +169,15 @@ def _get_device_props(serial: str) -> dict[str, Any]:
     cached = _PROP_CACHE.get(serial)
     if cached is not None:
         return cached
-    info: dict[str, Any] = {"name": "Android 手机", "android_version": "", "sdk": 0}
+    info: dict[str, Any] = {
+        "name": "Android 手机",
+        "android_version": "",
+        "sdk": 0,
+        "brand": "",
+        "manufacturer": "",
+        "oem_family": "",
+        "strict_oem": False,
+    }
     try:
         res = _run_adb(
             [
@@ -127,6 +186,7 @@ def _get_device_props(serial: str) -> dict[str, Any]:
                     "getprop ro.product.marketname; echo '|';"
                     "getprop ro.product.model; echo '|';"
                     "getprop ro.product.brand; echo '|';"
+                    "getprop ro.product.manufacturer; echo '|';"
                     "getprop ro.build.version.release; echo '|';"
                     "getprop ro.build.version.sdk"
                 ),
@@ -135,12 +195,17 @@ def _get_device_props(serial: str) -> dict[str, Any]:
             timeout=3.0,
         )
         parts = [p.strip() for p in res.stdout.split("|")]
-        if len(parts) >= 5:
-            market, model, brand, rel, sdk_s = parts[:5]
+        if len(parts) >= 6:
+            market, model, brand, mfr, rel, sdk_s = parts[:6]
             name = market or model or brand or "Android 手机"
             if brand and not market and brand.lower() not in name.lower():
                 name = f"{brand} {name}"
             info["name"] = name.strip()
+            info["brand"] = brand.strip().lower()
+            info["manufacturer"] = mfr.strip().lower()
+            oem = detect_oem_family(info["brand"], info["manufacturer"])
+            info["oem_family"] = oem
+            info["strict_oem"] = bool(oem)
             info["android_version"] = rel.strip()
             try:
                 info["sdk"] = int(sdk_s.strip())
@@ -150,6 +215,20 @@ def _get_device_props(serial: str) -> dict[str, Any]:
     except Exception:
         pass
     return info
+
+
+def _parse_appops_allowed(raw_text: str) -> bool:
+    low = (raw_text or "").lower()
+    if "allow" not in low:
+        return False
+    # Reject explicit deny/ignore/errored lines (e.g., "MOCK_LOCATION: ignore" or "Uid mode: ignore")
+    if any(bad in low for bad in ("deny", "ignore", "errored", "default")):
+        # Allow only if an explicit package/uid mock_location line says allow and is not overridden by ignore/deny
+        lines = [ln.strip() for ln in low.splitlines() if ln.strip()]
+        has_allow = any(("allow" in ln) and ("ignore" not in ln) and ("deny" not in ln) and ("errored" not in ln) for ln in lines)
+        has_block = any(("deny" in ln) or ("ignore" in ln) or ("errored" in ln) for ln in lines)
+        return has_allow and not has_block
+    return True
 
 
 def _inspect_mock_caps(serial: str) -> tuple[bool, bool, bool]:
@@ -169,13 +248,151 @@ def _inspect_mock_caps(serial: str) -> tuple[bool, bool, bool]:
         )
         sections = res.stdout.split("---")
         installed = "package:" in (sections[0] if len(sections) > 0 else "")
-        helper_ops = (sections[1] if len(sections) > 1 else "").lower()
-        shell_ops = (sections[2] if len(sections) > 2 else "").lower()
-        helper_allowed = installed and ("allow" in helper_ops) and ("deny" not in helper_ops)
-        shell_allowed = ("allow" in shell_ops) and ("deny" not in shell_ops)
+        helper_ops = sections[1] if len(sections) > 1 else ""
+        shell_ops = sections[2] if len(sections) > 2 else ""
+        helper_allowed = installed and _parse_appops_allowed(helper_ops)
+        shell_allowed = _parse_appops_allowed(shell_ops)
         return installed, helper_allowed, shell_allowed
     except Exception:
         return False, False, False
+
+
+def _oem_setup_hint(oem_family: str, ver_tag: str, conn_tag: str, installed: bool) -> str:
+    if installed:
+        return f"{ver_tag}{conn_tag} · 已装助手，请在手机「开发者选项 → 选择模拟位置信息应用」选中「星图定位助手」"
+    if oem_family == "xiaomi":
+        return f"{ver_tag}{conn_tag} · 小米/红米需先在开发者选项开启「USB 安装」，再点「一键配置安卓定位助手」"
+    if oem_family == "vivo":
+        return f"{ver_tag}{conn_tag} · vivo/iQOO 请点「一键配置安卓定位助手」，安装后在开发者选项选中它"
+    if oem_family == "oppo":
+        return f"{ver_tag}{conn_tag} · OPPO/一加/真我请点「一键配置安卓定位助手」并在开发者选项选中它"
+    if oem_family == "huawei":
+        return f"{ver_tag}{conn_tag} · 华为/荣耀请点「一键配置安卓定位助手」并在开发者选项选中它"
+    return f"{ver_tag}{conn_tag} · 需配置模拟位置应用：点击上方「一键配置安卓定位助手」"
+
+
+_LOC_COORD_RE = re.compile(
+    r"Location\[(?P<prov>[a-zA-Z0-9_]+)\s+(?P<lat>-?\d+(?:\.\d+)?)\s*,\s*(?P<lon>-?\d+(?:\.\d+)?)"
+)
+
+
+def parse_location_verification(
+    raw_output: str,
+    target_lat: float,
+    target_lon: float,
+    active_providers: list[str] | None = None,
+) -> dict[str, Any]:
+    """Parse batched location_mode + scan flags + dumpsys location output to verify real on-device effect."""
+    parts = raw_output.split("===SEP===")
+    loc_mode = parts[0].strip() if len(parts) > 0 else ""
+    wifi_scan = parts[1].strip() if len(parts) > 1 else ""
+    ble_scan = parts[2].strip() if len(parts) > 2 else ""
+    dumpsys_txt = parts[3] if len(parts) > 3 else ""
+
+    if loc_mode == "0":
+        return {
+            "ok": False,
+            "error_code": "android_location_off",
+            "message": "手机「位置信息（定位服务）」总开关未开启！请下拉手机控制中心打开定位开关后再试。",
+        }
+
+    scan_on = (wifi_scan == "1") or (ble_scan == "1")
+    low_dump = dumpsys_txt.lower()
+    dump_accessible = (
+        len(dumpsys_txt.strip()) >= 120
+        and ("permission denial" not in low_dump)
+        and ("provider" in low_dump or "location" in low_dump)
+    )
+
+    matched_providers: list[str] = []
+    seen_coords: list[tuple[str, float, float]] = []
+    has_mock_marker = any(
+        tok in low_dump
+        for tok in (
+            "[mock]",
+            " mock]",
+            " mock ",
+            "mock=true",
+            "ismock=true",
+            "test provider",
+            "testprovider",
+            "mockprovider",
+            "mocklocationprovider",
+            HELPER_PACKAGE,
+        )
+    )
+
+    if dump_accessible:
+        for m in _LOC_COORD_RE.finditer(dumpsys_txt):
+            prov = m.group("prov").lower()
+            try:
+                lat = float(m.group("lat"))
+                lon = float(m.group("lon"))
+            except ValueError:
+                continue
+            seen_coords.append((prov, lat, lon))
+            if abs(lat - target_lat) <= 0.15 and abs(lon - target_lon) <= 0.15:
+                if prov not in matched_providers:
+                    matched_providers.append(prov)
+
+        # If dumpsys is readable and contains real provider entries, yet NEITHER mock markers NOR target coords appear:
+        if not matched_providers and not has_mock_marker:
+            return {
+                "ok": False,
+                "error_code": "android_need_mock_app",
+                "message": (
+                    "检测到手机系统未应用模拟坐标（常见于小米 HyperOS / vivo OriginOS 拦截或未选模拟位置应用）："
+                    "请确认已在「开发者选项 → 选择模拟位置信息应用」中选中「星图定位助手」，并允许助手后台无限制运行后重试。"
+                ),
+            }
+
+    prov_list = matched_providers or list(active_providers or [])
+    prov_tag = "/".join(prov_list) if prov_list else "gps"
+    detail = f"已生效（{prov_tag}）"
+    if scan_on:
+        detail += " · 建议关闭手机「位置信息 → WLAN/蓝牙扫描」防止室内跳回真实位置"
+    elif prov_list == ["gps"]:
+        detail += " · 仅 GPS 通道生效，室内建议关闭「WLAN/蓝牙扫描」"
+
+    return {
+        "ok": True,
+        "verified": bool(matched_providers or has_mock_marker or not dump_accessible),
+        "matched_providers": matched_providers,
+        "scan_on": scan_on,
+        "detail": detail,
+    }
+
+
+def verify_android_mock_location(
+    serial: str,
+    target_lat: float,
+    target_lon: float,
+    active_providers: list[str] | None = None,
+) -> dict[str, Any]:
+    """Run a quick batched ADB check verifying location_mode, scan toggles, and dumpsys location."""
+    try:
+        res = _run_adb(
+            [
+                "shell",
+                (
+                    "settings get secure location_mode 2>/dev/null; echo '===SEP===';"
+                    "settings get global wifi_scan_always_enabled 2>/dev/null; echo '===SEP===';"
+                    "settings get global ble_scan_always_enabled 2>/dev/null; echo '===SEP===';"
+                    "dumpsys location 2>/dev/null | head -n 450"
+                ),
+            ],
+            serial=serial,
+            timeout=4.5,
+        )
+        return parse_location_verification(
+            res.stdout,
+            target_lat,
+            target_lon,
+            active_providers=active_providers,
+        )
+    except Exception:
+        prov_tag = "/".join(active_providers or ["gps"])
+        return {"ok": True, "verified": False, "matched_providers": [], "scan_on": False, "detail": f"已写入（{prov_tag}）"}
 
 
 def probe_android_devices() -> dict[str, Any]:
@@ -248,24 +465,25 @@ def probe_android_devices() -> dict[str, Any]:
         props = _get_device_props(serial)
         sdk = int(props.get("sdk", 0) or 0)
         ver = str(props.get("android_version", "") or "")
-        installed, helper_allowed, _ = _inspect_mock_caps(serial)
-        supports_cmd = sdk >= 31
+        oem_family = str(props.get("oem_family", "") or "")
+        strict_oem = bool(props.get("strict_oem", False))
+        installed, helper_allowed, shell_allowed = _inspect_mock_caps(serial)
+        supports_cmd = sdk >= 31 and (not strict_oem)
         conn_tag = "Wi-Fi 无线" if is_wifi else "USB"
+        ver_tag = f"Android {ver} · " if ver else ""
 
         if helper_allowed:
             mock_mode = "helper_apk"
             status_code = "ready"
-            ver_tag = f"Android {ver} · " if ver else ""
             hint = f"{ver_tag}{conn_tag} · 定位助手已就绪"
-        elif supports_cmd:
+        elif supports_cmd and shell_allowed:
             mock_mode = "cmd_location"
             status_code = "ready"
-            ver_tag = f"Android {ver} · " if ver else ""
-            hint = f"{ver_tag}{conn_tag} 就绪（免安装直连 / 可装助手）"
+            hint = f"{ver_tag}{conn_tag} · 原生直连已就绪"
         else:
             mock_mode = "needs_setup"
             status_code = "android_need_mock_app"
-            hint = "需要配置模拟位置应用：点击下方「一键配置安卓定位助手」"
+            hint = _oem_setup_hint(oem_family, ver_tag, conn_tag, installed)
 
         result["devices"].append({
             "connected": True,
@@ -276,6 +494,8 @@ def probe_android_devices() -> dict[str, Any]:
             "name": props.get("name", "Android 手机"),
             "android_version": ver,
             "sdk": sdk,
+            "oem_family": oem_family,
+            "strict_oem": strict_oem,
             "helper_installed": installed,
             "helper_mock_allowed": helper_allowed,
             "supports_cmd_location": supports_cmd,
@@ -470,28 +690,37 @@ def setup_android_device(serial: str | None = None) -> dict[str, Any]:
         }
 
     dev_serial = str(target_dev["serial"])
+    oem_family = str(target_dev.get("oem_family", "") or "")
     apk = resolve_helper_apk()
 
     if apk is not None:
         # Install or update helper APK
         try:
-            inst = _run_adb(["install", "-r", "-g", str(apk)], serial=dev_serial, timeout=30.0)
+            inst = _run_adb(["install", "-r", "-g", str(apk)], serial=dev_serial, timeout=35.0)
             combined = (inst.stdout + "\n" + inst.stderr).strip()
             if inst.returncode != 0 and "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in combined:
                 _run_adb(["uninstall", HELPER_PACKAGE], serial=dev_serial, timeout=15.0)
-                inst = _run_adb(["install", "-g", str(apk)], serial=dev_serial, timeout=30.0)
+                inst = _run_adb(["install", "-g", str(apk)], serial=dev_serial, timeout=35.0)
                 combined = (inst.stdout + "\n" + inst.stderr).strip()
             if inst.returncode != 0 and "Success" not in combined:
-                # Some OEMs (MIUI/HyperOS) require enabling "USB安装" on phone
-                if "USER_RESTRICTED" in combined or "INSTALL_CANCELED_BY_USER" in combined:
-                    return {
-                        "ok": False,
-                        "ready": False,
-                        "message": (
-                            "手机拦截了 USB 安装：请在手机 开发者选项 中开启「USB 安装」（小米/红米需登录账号）"
+                # OEM ROMs (Xiaomi HyperOS / vivo OriginOS / OPPO ColorOS) may block USB install
+                if any(k in combined for k in ("USER_RESTRICTED", "INSTALL_CANCELED_BY_USER", "VERIFICATION_FAILURE")):
+                    if oem_family == "xiaomi":
+                        msg = (
+                            "小米 HyperOS 拦截了 USB 安装：请在手机 开发者选项 中开启「USB 安装」（需登录小米账号）"
+                            "并关闭「监控 ADB 安装应用」，或在手机弹窗点「继续安装」，然后重试。"
+                        )
+                    elif oem_family == "vivo":
+                        msg = (
+                            "vivo OriginOS 拦截了 USB 安装：请在手机弹窗中点击「继续安装」（若需密码请验证 vivo 账号），"
+                            "或把 xingtu-android-helper.apk 传到手机手动安装，然后重试。"
+                        )
+                    else:
+                        msg = (
+                            "手机拦截了 USB 安装：请在手机 开发者选项 中开启「USB 安装」"
                             "或点击手机屏幕上的「继续安装」，然后重试。"
-                        ),
-                    }
+                        )
+                    return {"ok": False, "ready": False, "message": msg}
                 return {"ok": False, "ready": False, "message": f"安装星图定位助手失败：{combined or '请检查手机确认弹窗'}"}
         except Exception as exc:
             return {"ok": False, "ready": False, "message": f"安装定位助手超时或出错：{exc}"}
@@ -500,6 +729,7 @@ def setup_android_device(serial: str | None = None) -> dict[str, Any]:
         for perm in (
             "android.permission.ACCESS_FINE_LOCATION",
             "android.permission.ACCESS_COARSE_LOCATION",
+            "android.permission.ACCESS_BACKGROUND_LOCATION",
             "android.permission.POST_NOTIFICATIONS",
         ):
             try:
@@ -516,7 +746,7 @@ def setup_android_device(serial: str | None = None) -> dict[str, Any]:
             except Exception:
                 pass
 
-        # Attempt automatic mock_location appops grant
+        # Attempt automatic mock_location appops grant (succeeds on AOSP or when Xiaomi USB Security Settings is enabled)
         try:
             _run_adb(["shell", "appops", "set", HELPER_PACKAGE, "android:mock_location", "allow"], serial=dev_serial, timeout=5.0)
         except Exception:
@@ -539,7 +769,7 @@ def setup_android_device(serial: str | None = None) -> dict[str, Any]:
             "needs_manual_select": True,
             "message": (
                 "已安装「星图定位助手」并在手机打开开发者选项！\n"
-                "请在手机中滑到「选择模拟位置信息应用」并选中「星图定位助手」，回到电脑端即可开始模拟。"
+                "请在手机中滑到「选择模拟位置信息应用」并选中「星图定位助手」（建议顺便关闭「位置信息 → WLAN/蓝牙扫描」），回到电脑端即可开始模拟。"
             ),
         }
 
@@ -607,25 +837,40 @@ class AndroidSession:
         self.sock: socket.socket | None = None
         self._rfile = None
         self._cmd_providers: list[str] = []
+        self.active_providers: list[str] = []
+        self.verified = False
+        self.verify_detail = ""
 
     def connect(self) -> None:
         props = _get_device_props(self.serial)
         sdk = int(props.get("sdk", 0) or 0)
-        installed, helper_allowed, _ = _inspect_mock_caps(self.serial)
+        strict_oem = bool(props.get("strict_oem", False))
+        installed, helper_allowed, shell_allowed = _inspect_mock_caps(self.serial)
+        apk = resolve_helper_apk()
 
         # Auto-install or auto-upgrade helper APK if bundled and missing/outdated/unallowed
         need_upgrade = installed and _installed_helper_version(self.serial) < HELPER_MIN_VERSION_CODE
-        if (not helper_allowed or need_upgrade) and resolve_helper_apk() is not None:
+        setup_res: dict[str, Any] | None = None
+        if (not helper_allowed or need_upgrade) and apk is not None:
             setup_res = setup_android_device(self.serial)
             if setup_res.get("ready"):
                 installed, helper_allowed = True, True
+            else:
+                # Re-check in case APK was already authorized and only upgrade failed
+                installed, helper_allowed, shell_allowed = _inspect_mock_caps(self.serial)
 
         if installed and helper_allowed:
             self._connect_helper()
             self.engine = "helper_apk"
             return
 
-        if sdk >= 31:
+        # NEVER silently swallow Xiaomi / vivo / OPPO / Honor setup failures into flaky cmd_location!
+        if setup_res is not None and (strict_oem or setup_res.get("needs_manual_select") or not shell_allowed):
+            raise RuntimeError(
+                str(setup_res.get("message") or "请在安卓手机「开发者选项 → 选择模拟位置信息应用」中选中「星图定位助手」")
+            )
+
+        if sdk >= 31 and not strict_oem:
             try:
                 self._connect_cmd_location()
                 self.engine = "cmd_location"
@@ -641,8 +886,29 @@ class AndroidSession:
             raise RuntimeError("请在安卓手机「开发者选项 → 选择模拟位置信息应用」中选中「星图定位助手」")
         raise RuntimeError("安卓设备需要配置模拟位置应用：请点击「一键配置安卓定位助手」")
 
+    def _try_ping_helper(self, attempts: int = 8) -> tuple[bool, Exception | None]:
+        assert self.local_port is not None
+        last_err: Exception | None = None
+        for _ in range(attempts):
+            try:
+                s = socket.create_connection(("127.0.0.1", self.local_port), timeout=2.5)
+                s.settimeout(3.0)
+                rf = s.makefile("r", encoding="utf-8", errors="replace")
+                s.sendall(b"PING\n")
+                resp = rf.readline().strip()
+                if resp.startswith("OK"):
+                    self.sock = s
+                    self._rfile = rf
+                    return True, None
+                rf.close()
+                s.close()
+            except Exception as exc:
+                last_err = exc
+            time.sleep(0.25)
+        return False, last_err
+
     def _connect_helper(self) -> None:
-        # Ensure OEM battery freezer does not pause 500ms mock ticks when switching apps
+        # Ensure OEM battery freezer does not pause 300ms mock ticks when switching apps
         try:
             _run_adb(["shell", "dumpsys", "deviceidle", "whitelist", f"+{HELPER_PACKAGE}"], serial=self.serial, timeout=3.5)
         except Exception:
@@ -654,7 +920,7 @@ class AndroidSession:
             "-a", f"{HELPER_PACKAGE}.START_BRIDGE",
         ]
         res = _run_adb(start_args, serial=self.serial, timeout=6.0)
-        if res.returncode != 0:
+        if res.returncode != 0 or _has_cmd_error(res.stdout + " " + res.stderr):
             _run_adb(
                 ["shell", "am", "startservice", "-n", HELPER_SERVICE, "-a", f"{HELPER_PACKAGE}.START_BRIDGE"],
                 serial=self.serial,
@@ -667,33 +933,36 @@ class AndroidSession:
             raise RuntimeError(f"ADB 端口转发失败：{fwd.stderr.strip() or fwd.stdout.strip()}")
         self.local_port = int(fwd.stdout.strip())
 
-        # Wait up to 4s for service TCP server to respond to PING
-        last_err: Exception | None = None
-        for _ in range(16):
-            try:
-                s = socket.create_connection(("127.0.0.1", self.local_port), timeout=2.5)
-                s.settimeout(3.0)
-                rf = s.makefile("r", encoding="utf-8", errors="replace")
-                s.sendall(b"PING\n")
-                resp = rf.readline().strip()
-                if resp.startswith("OK"):
-                    self.sock = s
-                    self._rfile = rf
-                    return
-                rf.close()
-                s.close()
-            except Exception as exc:
-                last_err = exc
-            time.sleep(0.25)
-        raise RuntimeError(f"无法连接手机端「星图定位助手」服务（{last_err}）")
+        ok, last_err = self._try_ping_helper(attempts=8)
+        if ok:
+            return
+
+        # Xiaomi HyperOS / vivo OriginOS often block background service starts when Autostart is off.
+        # Launching MainActivity briefly starts MockLocationService from foreground with full FGS eligibility!
+        try:
+            _run_adb(
+                ["shell", "am", "start", "-n", HELPER_ACTIVITY],
+                serial=self.serial,
+                timeout=6.0,
+            )
+        except Exception:
+            pass
+
+        ok2, last_err2 = self._try_ping_helper(attempts=14)
+        if ok2:
+            return
+
+        raise RuntimeError(
+            f"无法连接手机端「星图定位助手」服务（{last_err2 or last_err}）：请在手机上手动点开一次「星图定位助手」App 并允许后台运行后重试"
+        )
 
     def _connect_cmd_location(self) -> None:
         res_ops = _run_adb(["shell", "appops", "set", "2000", "android:mock_location", "allow"], serial=self.serial, timeout=5.0)
-        if res_ops.returncode != 0:
-            err = (res_ops.stderr + " " + res_ops.stdout).strip()
+        ops_out = (res_ops.stderr + " " + res_ops.stdout).strip()
+        if res_ops.returncode != 0 or _has_cmd_error(ops_out):
             raise RuntimeError(
-                f"系统禁止 ADB 自动授权模拟位置（{err or 'SecurityException'}）："
-                "请点击「一键配置安卓定位助手」，或在小米/OPPO 开发者选项开启「USB调试（安全设置）」"
+                f"系统禁止 ADB 自动授权模拟位置（{ops_out or 'SecurityException'}）："
+                "请点击「一键配置安卓定位助手」，或在开发者选项开启「USB调试（安全设置）」"
             )
         added: list[str] = []
         last_err = ""
@@ -707,24 +976,26 @@ class AndroidSession:
                 serial=self.serial,
                 timeout=4.0,
             )
-            if r.returncode != 0:
+            combined = (r.stdout + " " + r.stderr).strip()
+            if r.returncode != 0 or _has_cmd_error(combined):
                 # Retry without optional flags for strict Android 12 builds
                 r = _run_adb(
                     ["shell", "cmd", "location", "providers", "add-test-provider", provider],
                     serial=self.serial,
                     timeout=4.0,
                 )
-            combined = (r.stdout + " " + r.stderr).strip()
-            if r.returncode == 0 or "already exists" in combined.lower():
+                combined = (r.stdout + " " + r.stderr).strip()
+            if (r.returncode == 0 and not _has_cmd_error(combined)) or "already exists" in combined.lower():
                 en = _run_adb(
                     ["shell", "cmd", "location", "providers", "set-test-provider-enabled", provider, "true"],
                     serial=self.serial,
                     timeout=4.0,
                 )
-                if en.returncode == 0:
+                en_out = (en.stdout + " " + en.stderr).strip()
+                if en.returncode == 0 and not _has_cmd_error(en_out):
                     added.append(provider)
                 else:
-                    last_err = (en.stdout + " " + en.stderr).strip()
+                    last_err = en_out
             else:
                 last_err = combined
 
@@ -733,6 +1004,7 @@ class AndroidSession:
                 f"系统拒绝注册模拟定位通道（{last_err or '需要定位助手'}）：请点击「一键配置安卓定位助手」"
             )
         self._cmd_providers = added
+        self.active_providers = list(added)
 
     def set_location(self, lat: float, lon: float, speed_mps: float = 0.0, bearing_deg: float = 0.0) -> None:
         if self.engine == "helper_apk":
@@ -745,30 +1017,47 @@ class AndroidSession:
                 if "MOCK_PERMISSION_DENIED" in resp:
                     raise RuntimeError("请在安卓手机「开发者选项 → 选择模拟位置信息应用」中选中「星图定位助手」")
                 raise RuntimeError(f"安卓定位助手写入失败：{resp or '连接中断'}")
+            parts = resp.split(None, 1)
+            if len(parts) > 1 and parts[1]:
+                self.active_providers = [p.strip() for p in parts[1].split(",") if p.strip()]
             return
 
         if self.engine == "cmd_location":
-            now_ms = int(time.time() * 1000)
             ok_any = False
             last_err = ""
             for provider in self._cmd_providers or ["gps"]:
+                # Omit --time so Android stamps the phone's own clock (avoids PC-vs-phone clock skew)
                 r = _run_adb(
                     [
                         "shell", "cmd", "location", "providers", "set-test-provider-location",
                         provider,
                         "--location", f"{lat:.7f},{lon:.7f}",
                         "--accuracy", "3.2",
-                        "--time", str(now_ms),
                     ],
                     serial=self.serial,
                     timeout=4.0,
                 )
-                if r.returncode == 0:
+                combined = (r.stdout + " " + r.stderr).strip()
+                if r.returncode == 0 and not _has_cmd_error(combined):
                     ok_any = True
                 else:
-                    last_err = (r.stdout + " " + r.stderr).strip()
+                    last_err = combined
             if not ok_any:
                 raise RuntimeError(f"写入安卓模拟坐标失败：{last_err or '设备已断开'}")
+
+    def verify_applied(self, lat: float, lon: float) -> dict[str, Any]:
+        """Verify via dumpsys location + location_mode that Android genuinely accepted the mock coordinate."""
+        res = verify_android_mock_location(
+            self.serial,
+            lat,
+            lon,
+            active_providers=self.active_providers,
+        )
+        if not res.get("ok"):
+            raise RuntimeError(str(res.get("message") or "检测到安卓系统未应用模拟定位"))
+        self.verified = True
+        self.verify_detail = str(res.get("detail") or "")
+        return res
 
     def clear(self) -> bool:
         ok = False
@@ -954,9 +1243,14 @@ class AndroidBridge:
                         session = sess
                     except Exception as exc:
                         msg = str(exc)
-                        code = "android_need_mock_app" if ("模拟位置" in msg or "助手" in msg) else "android_error"
+                        if "位置信息" in msg or "总开关未开启" in msg:
+                            code = "android_location_off"
+                        elif "模拟位置" in msg or "助手" in msg or "USB 安装" in msg:
+                            code = "android_need_mock_app"
+                        else:
+                            code = "android_error"
                         emit({"event": "phase", "phase": "retrying", "detail": msg, "error_code": code})
-                        self._wait(timeout=2.5)
+                        self._wait(timeout=2.8)
                         continue
 
                 with self._lock:
@@ -965,21 +1259,36 @@ class AndroidBridge:
                 if target is not None:
                     try:
                         session.set_location(*target)
-                        emit({"event": "sent", "lat": target[0], "lon": target[1]})
+                        if not session.verified:
+                            emit({"event": "phase", "phase": "connecting", "detail": "正在校验安卓系统定位生效状态…"})
+                            time.sleep(0.35)
+                            session.verify_applied(target[0], target[1])
+                        emit({
+                            "event": "sent",
+                            "lat": target[0],
+                            "lon": target[1],
+                            "detail": session.verify_detail,
+                        })
                     except Exception as exc:
                         session.close()
                         session = None
                         msg = str(exc)
-                        code = "android_need_mock_app" if ("模拟位置" in msg or "助手" in msg) else "android_error"
+                        if "位置信息" in msg or "总开关未开启" in msg:
+                            code = "android_location_off"
+                        elif "模拟位置" in msg or "助手" in msg or "USB 安装" in msg:
+                            code = "android_need_mock_app"
+                        else:
+                            code = "android_error"
                         emit({"event": "phase", "phase": "retrying", "detail": msg, "error_code": code})
-                        self._wait(timeout=2.5)
+                        self._wait(timeout=2.8)
                         continue
 
                 with self._lock:
                     if self.dirty or self.mode != "active" or self.quit_requested:
                         continue
-                # Refresh keepalive every 3.5s (helper APK also refreshes at 1Hz internally)
-                self._wait(timeout=3.5)
+                # Refresh keepalive (1.0s for cmd_location; 3.5s for helper APK which ticks at 300ms internally)
+                keepalive = 1.0 if (session is not None and session.engine == "cmd_location") else 3.5
+                self._wait(timeout=keepalive)
         finally:
             if session is not None:
                 session.close()

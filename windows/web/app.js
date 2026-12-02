@@ -1433,7 +1433,7 @@ function renderGuideDiagnostics(state) {
 
   const andAdbOk = Boolean(state?.adb_available);
   const andConnectedOk = Boolean(andDev && andDev.status_code !== "android_unauthorized");
-  const andReadyOk = Boolean(andDev && (andDev.helper_mock_allowed || andDev.supports_cmd_location));
+  const andReadyOk = Boolean(andDev && andDev.status_code === "ready");
 
   if (andAdbOk) {
     andBox.append(makeDiagPill("✓ 内置 ADB 就绪", "ok"));
@@ -1448,10 +1448,12 @@ function renderGuideDiagnostics(state) {
     andBox.append(makeDiagPill(`✓ 已接入 ${andDev.name || "Android"}`, "ok"));
     if (andDev.helper_mock_allowed) {
       andBox.append(makeDiagPill("✓ 星图定位助手已授权", "ok"));
-    } else if (andDev.supports_cmd_location) {
-      andBox.append(makeDiagPill("✓ 支持免安装直连 / 可装助手", "ok"));
+    } else if (andDev.status_code === "ready" && andDev.mock_mode === "cmd_location") {
+      andBox.append(makeDiagPill("✓ 原生直连已就绪", "ok"));
+    } else if (andDev.helper_installed) {
+      andBox.append(makeDiagPill("✗ 已装助手，待在开发者选项选中", "warn"));
     } else {
-      andBox.append(makeDiagPill("✗ 需配置模拟位置应用", "warn"));
+      andBox.append(makeDiagPill("✗ 需安装并授权星图定位助手", "warn"));
     }
   }
 
@@ -1516,16 +1518,36 @@ function renderSetupBanner(state) {
       { label: "查看图文步骤", cls: "chip-btn", onClick: () => openSetupGuide("ios") },
     ];
   } else if (code === "needs_trust" || code === "device_locked") {
-    key = "needs_trust";
-    title = "请先解锁 iPhone 并点击「信任此电脑」";
-    desc = "首次连接需要在手机屏幕上确认信任并输入锁屏密码。";
+    key = code;
+    title = code === "device_locked" ? "请先解锁 iPhone 屏幕" : "请解锁 iPhone 并点击「信任此电脑」";
+    desc = "首次连接已自动向手机发送信任请求，请在 iPhone 屏幕点击「信任」并输入锁屏密码；若未弹窗或刚点过信任没反应，点下方按钮重试。";
     actions = [
       {
         label: "触发信任弹窗",
         cls: "cta-primary compact-cta",
-        onClick: () => runHelperAction("/api/ios/pair", "正在触发 iPhone 信任弹窗，请在手机屏幕点击信任…"),
+        onClick: () => runHelperAction("/api/ios/pair", "正在等待 iPhone 信任并输入锁屏密码（最长 45 秒）…"),
       },
       { label: "查看步骤", cls: "chip-btn", onClick: () => openSetupGuide("ios") },
+    ];
+  } else if (code === "ddi_error") {
+    key = "ddi_error:" + (state.detail || "");
+    title = "首次挂载 iOS 开发者镜像失败（需联网）";
+    desc = state.detail || "全新 iPhone 首次使用需自动下载开发者镜像并经 Apple 服务器签名，请确保电脑网络可访问 GitHub / Apple（必要时开启代理）后重试。";
+    actions = [
+      { label: "刷新检测", cls: "cta-primary compact-cta", onClick: () => runHelperAction("/api/device/refresh", "正在重新检测 iPhone 状态…") },
+      { label: "查看步骤", cls: "chip-btn", onClick: () => openSetupGuide("ios") },
+    ];
+  } else if (code === "ios_error") {
+    key = "ios_error:" + (state.detail || state.hint || "");
+    title = "连接 iPhone 响应异常";
+    desc = state.detail || state.hint || "请确认 iPhone 已解锁屏幕；若刚点击「信任」请等待 3 秒后点下方重试或重新插拔数据线。";
+    actions = [
+      {
+        label: "重新触发信任",
+        cls: "cta-primary compact-cta",
+        onClick: () => runHelperAction("/api/ios/pair", "正在重新与 iPhone 配对信任…"),
+      },
+      { label: "刷新检测", cls: "chip-btn", onClick: () => runHelperAction("/api/device/refresh", "正在重新检测设备…") },
     ];
   } else if (code === "driver_missing" && !state.connected) {
     key = "driver_missing";
@@ -1543,6 +1565,13 @@ function renderSetupBanner(state) {
       { label: "刷新检测", cls: "chip-btn", onClick: () => runHelperAction("/api/device/refresh", "正在重新检测设备…") },
       { label: "安卓连接步骤", cls: "chip-btn", onClick: () => openSetupGuide("android") },
     ];
+  } else if (code === "android_location_off") {
+    key = "android_location_off";
+    title = "安卓手机「位置信息（定位服务）」开关未开启";
+    desc = "请下拉手机控制中心打开「位置信息 / GPS」总开关后重试。";
+    actions = [
+      { label: "刷新检测", cls: "cta-primary compact-cta", onClick: () => runHelperAction("/api/device/refresh", "正在重新检测设备…") },
+    ];
   } else if (code === "ios_wifi_needs_rp_pair") {
     key = "ios_wifi_needs_rp_pair";
     title = `已在局域网发现 ${state.device_name || "iPhone"}，需完成一次无线密钥配对`;
@@ -1551,19 +1580,24 @@ function renderSetupBanner(state) {
       { label: "打开无线配对", cls: "cta-primary compact-cta", onClick: () => openWifiDialog() },
     ];
   } else if (code === "android_need_mock_app") {
-    key = "android_need_mock_app";
-    title = "需要为安卓手机配置模拟位置权限";
-    desc = "一键安装并授权「星图定位助手」，如国产系统拦截会自动帮你在手机打开开发者选项。";
+    const dev = state.active_device || {};
+    key = `android_need_mock_app:${dev.oem_family || ""}:${dev.helper_installed ? 1 : 0}:${state.detail || ""}`;
+    title = dev.helper_installed ? "请在手机开发者选项选中「星图定位助手」" : "需要为安卓手机安装并授权「星图定位助手」";
+    desc = state.detail || state.hint || "国产安卓（小米 HyperOS / vivo OriginOS 等）必须安装并在「开发者选项 → 选择模拟位置信息应用」选中「星图定位助手」才能真正修改定位。";
     actions = [
       {
-        label: "一键配置安卓定位助手",
+        label: dev.helper_installed ? "手机打开开发者选项" : "一键配置安卓定位助手",
         cls: "cta-primary compact-cta",
-        onClick: () => runHelperAction("/api/android/setup", "正在为安卓手机安装并配置星图定位助手…"),
+        onClick: dev.helper_installed
+          ? () => runHelperAction("/api/android/open_dev_options", "正在手机上打开开发者选项…")
+          : () => runHelperAction("/api/android/setup", "正在为安卓手机安装并配置星图定位助手…"),
       },
       {
-        label: "手机打开开发者选项",
+        label: dev.helper_installed ? "重新安装/授权助手" : "手机打开开发者选项",
         cls: "chip-btn",
-        onClick: () => runHelperAction("/api/android/open_dev_options", "正在手机上打开开发者选项…"),
+        onClick: dev.helper_installed
+          ? () => runHelperAction("/api/android/setup", "正在重新安装并配置星图定位助手…")
+          : () => runHelperAction("/api/android/open_dev_options", "正在手机上打开开发者选项…"),
       },
     ];
   }
@@ -1650,19 +1684,23 @@ function updateDeviceStatus(state) {
   const verb = transportVerb();
   if (state.phase === "connecting") {
     dot.classList.add("retrying");
-    $("device-sub").textContent = isAndroidSim ? "正在建立 Android 模拟定位通道…" : "正在建立 iOS 开发者定位隧道…";
+    $("device-sub").textContent = state.detail || (isAndroidSim ? "正在建立 Android 模拟定位通道…" : "正在建立 iOS 开发者定位隧道…");
   } else if (state.phase === "retrying") {
     dot.classList.add("retrying");
     $("device-sub").textContent = state.detail || "连接中断，正在自动重连…";
   } else if (state.phase === "sending") {
     if (state.mode === "running") {
       dot.classList.add("running");
-      $("device-sub").textContent = `模拟${verb}同步中 · 实时每秒更新`;
+      $("device-sub").textContent = state.detail ? `模拟${verb}同步中 · ${state.detail}` : `模拟${verb}同步中 · 实时每秒更新`;
     } else {
       dot.classList.add("connected");
-      $("device-sub").textContent = "模拟定位维持中 · 自动保活";
+      $("device-sub").textContent = state.detail ? `模拟定位维持中 · ${state.detail}` : "模拟定位维持中 · 自动保活";
     }
-  } else if (state.status_code === "dev_mode_off" || state.status_code === "needs_trust" || state.status_code === "ios_wifi_needs_rp_pair" || state.status_code === "android_unauthorized" || state.status_code === "android_need_mock_app") {
+  } else if ([
+    "dev_mode_off", "needs_trust", "device_locked", "ddi_error", "ios_error",
+    "ios_wifi_needs_rp_pair", "android_unauthorized", "android_need_mock_app",
+    "android_location_off", "android_error",
+  ].includes(state.status_code)) {
     dot.classList.add("retrying");
     $("device-sub").textContent = state.hint || "请按上方提示完成首次配置";
   } else if (state.driver_missing) {
