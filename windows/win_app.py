@@ -139,6 +139,7 @@ if "--self-test" in sys.argv:
         _trace("import geo/updater/routing/app/workers")
         import android_worker  # noqa: E402
         import app  # noqa: E402, F401
+        import driver_installer  # noqa: E402, F401
         import geo  # noqa: E402, F401
         import ios_worker  # noqa: E402, F401
         import routing  # noqa: E402, F401

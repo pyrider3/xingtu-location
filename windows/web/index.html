@@ -381,13 +381,13 @@
     </aside>
   </div>
 
-  <!-- Native Modal Setup Guide Dialog (modern-web-guidance: native <dialog>, closedby="any", level-1 heading) -->
+  <!-- Native Modal Setup Guide / First-Run Onboarding Wizard (modern-web-guidance: native <dialog>, closedby="any", level-1 heading) -->
   <dialog id="setup-guide-dialog" class="guide-dialog" closedby="any" aria-labelledby="guide-dialog-title">
     <div class="guide-shell">
       <header class="guide-header">
         <div>
-          <h1 id="guide-dialog-title" class="guide-title">手机连接与新手向导</h1>
-          <p class="muted-note guide-subtitle">首次使用只需按以下步骤配置一次，后续插线即用</p>
+          <h1 id="guide-dialog-title" class="guide-title">3 步快速开始 · 手机连接向导</h1>
+          <p class="muted-note guide-subtitle">先选你的手机类型，跟着下方进度一步一步点按钮即可直接用（仅首次需要）</p>
         </div>
         <button id="guide-close-x" class="icon-btn" type="button" aria-label="关闭连接向导" autofocus>
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
@@ -395,10 +395,11 @@
       </header>
 
       <div class="segmented guide-tabs" role="tablist" aria-label="手机系统选择">
-        <button id="guide-tab-ios" class="seg-btn active" type="button" role="tab" aria-selected="true" data-guide-tab="ios">iPhone (iOS)</button>
-        <button id="guide-tab-android" class="seg-btn" type="button" role="tab" aria-selected="false" data-guide-tab="android">Android (安卓)</button>
+        <button id="guide-tab-ios" class="seg-btn active" type="button" role="tab" aria-selected="true" data-guide-tab="ios">我用 iPhone (iOS)</button>
+        <button id="guide-tab-android" class="seg-btn" type="button" role="tab" aria-selected="false" data-guide-tab="android">我用安卓 (Android)</button>
       </div>
 
+      <div id="guide-ready-banner" class="ready-banner" role="status" hidden>🎉 手机已完全就绪！点右下角「开始使用」，点击地图任意位置即可开始模拟定位或跑步。</div>
       <div id="guide-feedback" class="feedback-banner" role="status" hidden></div>
 
       <div class="guide-body">
@@ -407,45 +408,44 @@
           <div id="ios-status-pills" class="status-pill-row"></div>
 
           <ol class="step-list">
-            <li class="step-item">
-              <span class="step-num">1</span>
+            <li id="guide-ios-step1" class="step-item highlight-step">
+              <span class="step-num" data-step="1">1</span>
               <div class="step-content">
-                <strong>安装 Apple USB 驱动并连接数据线</strong>
-                <p>Windows 电脑请先在 Microsoft Store 安装 <b>Apple Devices</b>（或安装 <b>iTunes</b>）。用支持数据传输的数据线将 iPhone 连接到电脑。</p>
+                <strong>自动安装 Apple USB 驱动（无需手动折腾）</strong>
+                <p>新电脑首次连接 iPhone 需要 Apple 驱动。点下方按钮由软件直接从 Apple 官方联网下载，并<b>仅安装轻量纯净版 USB 驱动（约 33 MB，不装臃肿 iTunes）</b>：</p>
+                <div class="step-actions">
+                  <button id="guide-ios-install-driver-btn" class="cta-primary compact-cta" type="button">一键联网下载并安装 Apple 驱动</button>
+                  <button id="guide-ios-store-btn" class="chip-btn" type="button">去应用商店装 Apple Devices</button>
+                </div>
+                <div id="driver-progress-box" class="driver-progress-box" hidden>
+                  <div class="progress-track" aria-hidden="true">
+                    <div id="driver-progress-fill" class="progress-fill"></div>
+                  </div>
+                  <div class="driver-progress-row">
+                    <span id="driver-progress-text" class="muted-note tabular">准备下载…</span>
+                    <button id="driver-cancel-btn" class="chip-btn" type="button" hidden>取消</button>
+                  </div>
+                </div>
               </div>
             </li>
-            <li class="step-item">
-              <span class="step-num">2</span>
+            <li id="guide-ios-step2" class="step-item">
+              <span class="step-num" data-step="2">2</span>
               <div class="step-content">
-                <strong>解锁 iPhone 并点击「信任此电脑」</strong>
-                <p>解锁手机屏幕，在弹窗中选择 <b>信任</b> 并输入锁屏密码。如果手机未弹出提示，可点击下方按钮主动触发。</p>
+                <strong>插上数据线、解锁手机并点击「信任此电脑」</strong>
+                <p>用支持数据传输的数据线将 iPhone 连到电脑，解锁屏幕后在弹窗点 <b>信任</b> 并输入锁屏密码。若未弹窗可点下方按钮主动触发：</p>
                 <div class="step-actions">
                   <button id="guide-ios-pair-btn" class="chip-btn" type="button">触发「信任此电脑」弹窗</button>
                 </div>
               </div>
             </li>
-            <li class="step-item highlight-step">
-              <span class="step-num">3</span>
+            <li id="guide-ios-step3" class="step-item">
+              <span class="step-num" data-step="3">3</span>
               <div class="step-content">
-                <strong>一键显示隐藏的「开发者模式」入口（iOS 16+ 必做）</strong>
-                <p>新买的或从未连接过开发工具的 iPhone，系统设置里<b>默认找不到「开发者模式」开关</b>。先点下方按钮，软件会立即让该选项出现在手机设置中：</p>
+                <strong>开启「开发者模式」（iOS 16+ 首次必做）</strong>
+                <p>新 iPhone 设置里默认隐藏此开关。先点下方按钮让它显示出来，再到手机 <b>设置 → 隐私与安全性 → 最底部「开发者模式」</b> 打开并重启，重启解锁后点 <b>打开</b> 即可开始使用！</p>
                 <div class="step-actions">
                   <button id="guide-ios-reveal-btn" class="cta-primary compact-cta" type="button">一键在 iPhone 上显示开发者模式</button>
                 </div>
-              </div>
-            </li>
-            <li class="step-item">
-              <span class="step-num">4</span>
-              <div class="step-content">
-                <strong>在 iPhone 上打开「开发者模式」并重启</strong>
-                <p>打开手机 <b>设置 → 隐私与安全性 → 滑到最底部 → 开发者模式</b>，打开开关，按提示点击 <b>重新启动</b>。</p>
-              </div>
-            </li>
-            <li class="step-item">
-              <span class="step-num">5</span>
-              <div class="step-content">
-                <strong>重启后确认开启</strong>
-                <p>手机重启并解锁后，屏幕会弹窗询问是否打开开发者模式，点击 <b>打开</b> 并输入锁屏密码。回到本软件看到绿灯「已连接」即可开始使用！</p>
               </div>
             </li>
           </ol>
@@ -456,32 +456,25 @@
           <div id="android-status-pills" class="status-pill-row"></div>
 
           <ol class="step-list">
-            <li class="step-item">
-              <span class="step-num">1</span>
+            <li id="guide-and-step1" class="step-item step-done">
+              <span class="step-num" data-step="1">✓</span>
               <div class="step-content">
-                <strong>开启手机「开发者选项」</strong>
-                <p>打开手机 <b>设置 → 关于手机 → 连续点击「版本号 / MIUI / HyperOS / 系统版本」7 次</b>，直到提示“您已处于开发者模式”。</p>
+                <strong>内置 ADB 与星图定位助手已就绪</strong>
+                <p>Windows 版已内置 ADB 工具与安卓助手，<b>无需安装 iTunes 或额外下载电脑驱动</b>。</p>
               </div>
             </li>
-            <li class="step-item">
-              <span class="step-num">2</span>
+            <li id="guide-and-step2" class="step-item">
+              <span class="step-num" data-step="2">2</span>
               <div class="step-content">
-                <strong>打开「USB 调试」</strong>
-                <p>返回 <b>设置 → 系统 / 更多设置 → 开发者选项</b>，开启 <b>USB 调试</b>。小米 / 红米手机建议同时开启 <b>USB 调试（安全设置）</b> 与 <b>USB 安装</b>。</p>
+                <strong>在手机开启「USB 调试」并插线点击允许</strong>
+                <p>手机打开 <b>设置 → 关于手机 → 连点「版本号 / 系统版本」7 次</b>，再进入 <b>开发者选项</b> 打开 <b>USB 调试</b>（小米/红米建议同开「USB 调试（安全设置）」与「USB 安装」），插线选「文件传输」并勾选允许。</p>
               </div>
             </li>
-            <li class="step-item">
-              <span class="step-num">3</span>
+            <li id="guide-and-step3" class="step-item highlight-step">
+              <span class="step-num" data-step="3">3</span>
               <div class="step-content">
-                <strong>插线连接并点击「允许 USB 调试」</strong>
-                <p>用数据线连接电脑（USB 模式选「文件传输」），在手机弹窗勾选 <b>一律允许此计算机进行调试</b> 并点击 <b>允许</b>。</p>
-              </div>
-            </li>
-            <li class="step-item highlight-step">
-              <span class="step-num">4</span>
-              <div class="step-content">
-                <strong>配置模拟位置权限（一键完成）</strong>
-                <p>Android 12+ 原生系统支持免安装直连；小米 / 华为 / OPPO / vivo / 旧版安卓推荐点击下方按钮自动安装 <b>星图定位助手</b>（支持实时配速、方向与基站位置同步）。若系统要求手动选择，会在手机自动打开开发者选项，在 <b>选择模拟位置信息应用</b> 中选中 <b>星图定位助手</b> 即可。</p>
+                <strong>一键配置模拟位置权限</strong>
+                <p>Android 12+ 原生系统支持免安装直连；国产手机推荐点下方按钮一键安装授权 <b>星图定位助手</b>（如系统要求手动选择，会在手机自动打开开发者选项，在 <b>选择模拟位置信息应用</b> 选中「星图定位助手」即可）。</p>
                 <div class="step-actions">
                   <button id="guide-android-setup-btn" class="cta-primary compact-cta" type="button">一键安装并配置星图定位助手</button>
                   <button id="guide-android-dev-btn" class="chip-btn" type="button">在手机打开开发者选项</button>
@@ -489,10 +482,10 @@
               </div>
             </li>
             <li class="step-item">
-              <span class="step-num">5</span>
+              <span class="step-num">!</span>
               <div class="step-content">
-                <strong>若个别 App 仍显示真实位置（重要排查）</strong>
-                <p>请先在手机 <b>设置 → 位置信息 → 提高精确度</b> 中关闭 <b>WLAN 扫描</b> 与 <b>蓝牙扫描</b>（避免 Wi-Fi 把定位拉回原点）。注意：安卓免 Root 模式下系统会强制附加 <code>isMock</code> 标记，<b>微信（位置共享/小程序）</b>等内置反模拟风控的 App 可能会主动忽略模拟 GPS 并回退到基站/Wi-Fi；强检测 App 建议优先使用 iPhone，或配合 Root + LSPosed 隐藏模拟位置模块。</p>
+                <strong>若个别 App 仍显示真实位置（排查说明）</strong>
+                <p>请在手机 <b>设置 → 位置信息 → 提高精确度</b> 中关闭 <b>WLAN 扫描</b> 与 <b>蓝牙扫描</b>。安卓免 Root 模式下系统会给坐标附加 <code>isMock</code> 标记，<b>微信</b>等反模拟风控 App 可能会忽略模拟 GPS；此类强风控场景建议优先使用 iPhone。</p>
               </div>
             </li>
           </ol>
@@ -501,9 +494,7 @@
 
       <footer class="guide-footer">
         <button id="guide-refresh-btn" class="chip-btn" type="button">重新检测设备状态</button>
-        <form method="dialog">
-          <button class="cta-tonal compact-close" type="submit" value="close">我知道了</button>
-        </form>
+        <button id="guide-done-btn" class="cta-tonal compact-close" type="button">暂不配置，先看地图</button>
       </footer>
     </div>
   </dialog>
@@ -660,8 +651,8 @@
 
       <div class="sponsor-body">
         <div class="sponsor-qr-card">
-          <img class="sponsor-qr-img" src="/sponsor-qr.jpg" alt="微信赞赏码：can you buy me a coffee" width="236" height="224">
-          <div class="sponsor-qr-caption">微信扫一扫 · 请作者喝杯奶茶 / 咖啡</div>
+          <img class="sponsor-qr-img" src="/sponsor-qr.jpg" alt="微信赞赏码：觉得好的话，可以请我喝奶茶" width="240" height="240">
+          <div class="sponsor-qr-caption">微信扫一扫 · “觉得好的话，可以请我喝奶茶”</div>
         </div>
         <p class="muted-note sponsor-note">星图定位完全免费且开源，所有功能均无任何付费限制。<br>赞赏纯属自愿，每一份鼓励都会成为持续维护与更新的动力，感谢支持！</p>
       </div>

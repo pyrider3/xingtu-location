@@ -30,6 +30,7 @@ from app import (
     reveal_ios_developer_mode,
     setup_android_device,
 )
+from driver_installer import AppleDriverInstaller
 from geo import PlaceSearch
 from icons import icon_widget, make_icon_texture, set_icon
 from map_view import MAP_STYLES, MapView
@@ -839,6 +840,7 @@ def load_prefs(default_dark: bool) -> dict:
         "auto_restore_on_target": True,
         "follow_runner": True,
         "terms_accepted_version": "",
+        "onboarding_done": False,
     }
     try:
         loaded = json.loads(PREFS_PATH.read_text(encoding="utf-8"))
@@ -913,11 +915,14 @@ class Window(Adw.ApplicationWindow):
         self._setup_banner_key = ""
         self._guide_window: Gtk.Window | None = None
         self._guide_feedback: Gtk.Label | None = None
+        self._guide_ready_lbl: Gtk.Label | None = None
+        self._guide_done_btn: Gtk.Button | None = None
         self._guide_ios_pills: Gtk.Box | None = None
         self._guide_and_pills: Gtk.Box | None = None
         self._guide_stack: Gtk.Stack | None = None
         self._guide_tab_ios: Gtk.ToggleButton | None = None
         self._guide_tab_and: Gtk.ToggleButton | None = None
+        self.driver_installer = AppleDriverInstaller(on_done=lambda st: GLib.idle_add(self._on_driver_install_done, st))
         self._wifi_window: Gtk.Window | None = None
         self._wifi_feedback: Gtk.Label | None = None
         self._wifi_addr_entry: Gtk.Entry | None = None
@@ -984,6 +989,8 @@ class Window(Adw.ApplicationWindow):
         GLib.timeout_add_seconds(4, self._bg_check_updates)
         if str(self.prefs.get("terms_accepted_version") or "") != TERMS_VERSION:
             GLib.idle_add(self._show_first_run_terms)
+        elif not bool(self.prefs.get("onboarding_done")):
+            GLib.timeout_add(900, self._show_first_run_onboarding)
 
     # ---------- Theme & Icon Management ----------
 
@@ -2904,6 +2911,41 @@ class Window(Adw.ApplicationWindow):
             else:
                 self._guide_and_pills.append(self._make_diag_pill("✗ 需配置模拟位置应用", "warn"))
 
+        any_ready = bool(self.connected and str(self.device_info.get("status_code") or "") == "ready")
+        if self._guide_ready_lbl is not None:
+            self._guide_ready_lbl.set_visible(any_ready)
+        if self._guide_done_btn is not None:
+            self._guide_done_btn.set_label("🎉 开始使用星图定位" if any_ready else "暂不配置，先看地图")
+            if any_ready:
+                self._guide_done_btn.remove_css_class("cta-tonal")
+                self._guide_done_btn.add_css_class("cta-primary")
+            else:
+                self._guide_done_btn.remove_css_class("cta-primary")
+                self._guide_done_btn.add_css_class("cta-tonal")
+
+    def _start_driver_install(self, _btn=None) -> None:
+        self._guide_message("正在检查并自动安装系统驱动依赖（usbmuxd / libimobiledevice / adb）…")
+        self.driver_installer.start()
+
+    def _on_driver_install_done(self, status: dict) -> bool:
+        if self.closing:
+            return GLib.SOURCE_REMOVE
+        msg = str(status.get("message") or "驱动检查完成")
+        self._guide_message(msg, warn=not bool(status.get("ok")))
+        self._refresh_device()
+        return GLib.SOURCE_REMOVE
+
+    def _mark_onboarding_done(self) -> None:
+        if not bool(self.prefs.get("onboarding_done")):
+            self.prefs["onboarding_done"] = True
+            save_prefs(self.prefs)
+
+    def _show_first_run_onboarding(self) -> bool:
+        if not self.closing and not bool(self.prefs.get("onboarding_done")):
+            if not (self.connected and str(self.device_info.get("status_code") or "") == "ready"):
+                self._open_setup_guide()
+        return GLib.SOURCE_REMOVE
+
     def _make_step_card(self, num: str, title: str, body: str, highlight: bool = False, actions: list[tuple[str, str, object]] | None = None) -> Gtk.Box:
         card = hbox(10)
         card.add_css_class("guide-step-highlight" if highlight else "guide-step-card")
@@ -2944,20 +2986,29 @@ class Window(Adw.ApplicationWindow):
             root.set_margin_bottom(16)
 
             header = vbox(2)
-            header.append(make_label("手机连接与新手向导", "brand-title"))
-            header.append(make_label("首次使用按步骤配置一次即可，后续插线即用", "muted-note"))
+            header.append(make_label("3 步快速开始 · 手机连接向导", "brand-title"))
+            header.append(make_label("先选你的手机类型，跟着下方进度一步一步点按钮即可直接用（仅首次需要）", "muted-note", wrap=True))
             root.append(header)
 
             tabs = hbox(4)
             tabs.add_css_class("segmented")
             tabs.set_homogeneous(True)
-            tab_ios = Gtk.ToggleButton(label="iPhone (iOS)")
+            tab_ios = Gtk.ToggleButton(label="我用 iPhone (iOS)")
             tab_ios.set_active(True)
-            tab_and = Gtk.ToggleButton(label="Android (安卓)")
+            tab_and = Gtk.ToggleButton(label="我用安卓 (Android)")
             tab_and.set_group(tab_ios)
             tabs.append(tab_ios)
             tabs.append(tab_and)
             root.append(tabs)
+
+            ready_lbl = make_label(
+                "🎉 手机已完全就绪！点右下角「开始使用」，点击地图任意位置即可开始模拟定位或跑步。",
+                "feedback-banner",
+                wrap=True,
+            )
+            ready_lbl.set_visible(False)
+            root.append(ready_lbl)
+            self._guide_ready_lbl = ready_lbl
 
             fb = make_label("", "feedback-banner", wrap=True)
             fb.set_visible(False)
@@ -2977,27 +3028,20 @@ class Window(Adw.ApplicationWindow):
             self._guide_ios_pills = ios_pills
             ios_page.append(ios_pills)
             ios_page.append(self._make_step_card(
-                "1", "连接数据线并确认 usbmuxd 运行",
-                "使用带数据传输功能的 USB 线连接 iPhone，确保系统 usbmuxd 服务正在运行。",
+                "1", "一键检查并安装系统驱动依赖（usbmuxd / libimobiledevice）",
+                "Linux 需安装 usbmuxd 与 libimobiledevice（点下方按钮可一键联网自动安装），然后用数据线连接 iPhone。",
+                actions=[("一键检查 / 安装驱动依赖", "chip-btn", self._start_driver_install)],
             ))
             ios_page.append(self._make_step_card(
-                "2", "解锁 iPhone 并点击「信任此电脑」",
-                "解锁屏幕并在弹窗点击「信任」后输入锁屏密码。若未弹窗可点下方按钮触发：",
+                "2", "插上数据线、解锁手机并点击「信任此电脑」",
+                "解锁屏幕并在弹窗点击「信任」后输入锁屏密码。若未弹窗可点下方按钮主动触发：",
                 actions=[("触发「信任此电脑」弹窗", "chip-btn", lambda _: self._run_helper_action(pair_ios_device, "正在触发 iPhone 信任弹窗，请在手机屏幕点击信任…", in_guide=True))],
             ))
             ios_page.append(self._make_step_card(
-                "3", "一键显示隐藏的「开发者模式」入口（iOS 16+ 必做）",
-                "新 iPhone 在系统设置里默认看不到「开发者模式」开关！先点下方按钮，软件会立即让该开关显示出来：",
+                "3", "开启「开发者模式」（iOS 16+ 首次必做）",
+                "新 iPhone 系统设置里默认隐藏此开关！先点下方按钮让它显示出来，再到手机 设置 → 隐私与安全性 → 最底部「开发者模式」打开并重启，重启解锁后点「打开」即可开始使用！",
                 highlight=True,
                 actions=[("一键在 iPhone 上显示开发者模式", "cta-primary", lambda _: self._run_helper_action(reveal_ios_developer_mode, "正在通过 AMFI 在 iPhone 上显示「开发者模式」…", in_guide=True))],
-            ))
-            ios_page.append(self._make_step_card(
-                "4", "在 iPhone 上开启「开发者模式」并重启",
-                "打开手机 设置 → 隐私与安全性 → 滑到最底部 → 开发者模式 → 打开开关，按提示点击「重新启动」。",
-            ))
-            ios_page.append(self._make_step_card(
-                "5", "重启后确认开启",
-                "重启解锁后，弹窗点击「打开」并输入锁屏密码。回到本软件即可开始定位或模拟跑步！",
             ))
             ios_scroll.set_child(ios_page)
             stack.add_named(ios_scroll, "ios")
@@ -3057,9 +3101,15 @@ class Window(Adw.ApplicationWindow):
             sp = Gtk.Box()
             sp.set_hexpand(True)
             bottom.append(sp)
-            close_btn = Gtk.Button(label="我知道了")
+            close_btn = Gtk.Button(label="暂不配置，先看地图")
             close_btn.add_css_class("cta-tonal")
-            close_btn.connect("clicked", lambda _: win.set_visible(False))
+
+            def _finish_guide(_b) -> None:
+                self._mark_onboarding_done()
+                win.set_visible(False)
+
+            close_btn.connect("clicked", _finish_guide)
+            self._guide_done_btn = close_btn
             bottom.append(close_btn)
             root.append(bottom)
 
@@ -3079,6 +3129,8 @@ class Window(Adw.ApplicationWindow):
         self._guide_window.present()
 
     def _on_guide_close(self, win: Gtk.Window) -> bool:
+        if win is self._guide_window:
+            self._mark_onboarding_done()
         win.set_visible(False)
         return True
 
@@ -3448,10 +3500,14 @@ class Window(Adw.ApplicationWindow):
             accept_btn.add_css_class("cta-primary")
 
             def _accept(_b) -> None:
+                first_accept = str(self.prefs.get("terms_accepted_version") or "") != TERMS_VERSION
                 self.prefs["terms_accepted_version"] = TERMS_VERSION
                 save_prefs(self.prefs)
                 self._terms_mandatory = False
                 win.set_visible(False)
+                if first_accept and not bool(self.prefs.get("onboarding_done")):
+                    if not (self.connected and str(self.device_info.get("status_code") or "") == "ready"):
+                        GLib.idle_add(self._open_setup_guide)
 
             accept_btn.connect("clicked", _accept)
             self._terms_accept_btn = accept_btn
@@ -3498,12 +3554,12 @@ class Window(Adw.ApplicationWindow):
             qr_path = APP_DIR / "sponsor-qr.jpg"
             if qr_path.is_file():
                 pic = Gtk.Picture.new_for_filename(str(qr_path))
-                pic.set_size_request(240, 228)
+                pic.set_size_request(240, 240)
                 pic.set_content_fit(Gtk.ContentFit.CONTAIN)
                 qr_card.append(pic)
             else:
                 qr_card.append(make_label("赞赏码图片未找到（sponsor-qr.jpg）", "muted-note"))
-            cap = make_label("微信扫一扫 · 请作者喝杯奶茶 / 咖啡", "sponsor-qr-caption")
+            cap = make_label("微信扫一扫 · “觉得好的话，可以请我喝奶茶”", "sponsor-qr-caption")
             cap.set_halign(Gtk.Align.CENTER)
             qr_card.append(cap)
             root.append(qr_card)

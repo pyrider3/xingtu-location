@@ -31,6 +31,7 @@ if build_meta.is_file():
 
 binaries = []
 hiddenimports = [
+    "driver_installer",
     "geo",
     "updater",
     "routing",

@@ -7,9 +7,9 @@
    - 如仍想免去解压步骤，推荐直接从 GitHub Releases 下载安装版：XingtuLocation-Setup-x64.exe。
 
 2. 连接 iPhone (iOS)：
-   - 请先在 Microsoft Store 安装「Apple Devices」或安装「iTunes」以提供 Apple USB 驱动。
+   - 首次打开同意条款后会自动弹出「3 步快速开始」向导：如果缺少 Apple 驱动，直接点软件内「一键联网下载并安装 Apple 驱动」即可自动完成（只装轻量 USB 驱动，不装臃肿 iTunes）。
    - 解锁 iPhone 并用数据线连接电脑，点击「信任此电脑」。
-   - iOS 16 及以上首次使用需开启「开发者模式」：点击软件内的「连接向导」→「一键在 iPhone 上显示开发者模式」，
+   - iOS 16 及以上首次使用需开启「开发者模式」：点击向导中的「一键在 iPhone 上显示开发者模式」，
      再前往手机 设置 → 隐私与安全性 → 滑到最底部 → 开发者模式 → 开启并重启即可。
 
 3. 连接 Android (安卓)：

@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "app.py"
+      - "driver_installer.py"
       - "geo.py"
       - "updater.py"
       - "ios_worker.py"
@@ -64,7 +65,7 @@ jobs:
 
       - name: Verify backend & worker imports
         run: |
-          python -c "import geo, updater, routing, app, ios_worker, android_worker, webview, clr; from windows import win_backend; print('Imports OK', updater.APP_VERSION)"
+          python -c "import driver_installer, geo, updater, routing, app, ios_worker, android_worker, webview, clr; from windows import win_backend; print('Imports OK', updater.APP_VERSION)"
           python ios_worker.py --probe-once
           python android_worker.py --probe-once
 
@@ -200,7 +201,7 @@ jobs:
             '- **安卓定位助手独立包**：`xingtu-android-helper.apk` — Windows 版已内置该 APK 及 ADB，此独立包供 Linux 用户或手动安装使用。',
             '',
             '### 首次连接说明',
-            '- **iPhone (iOS 16+)**：请确保 Windows 已安装 Microsoft Store 版 **Apple Devices** 或 **iTunes**。打开软件后点击 **「向导」→「一键在 iPhone 上显示开发者模式」**，按引导在手机 `设置 → 隐私与安全性 → 开发者模式` 中开启并重启即可。',
+            '- **iPhone (iOS 16+)**：首次打开会自动弹出「3 步快速开始」向导！若缺少 Apple 驱动，**直接在软件内点击「一键联网下载并安装 Apple 驱动」**即可自动从 Apple 官方下载并仅安装轻量 USB 驱动（无需手动安装臃肿 iTunes）；随后点「一键在 iPhone 上显示开发者模式」按提示开启重启即可。',
             '- **Android (安卓)**：无需 iTunes！在手机开启 `开发者选项 → USB 调试` 并插线授权，Android 12+ 原生系统支持直连，国产 ROM 或旧版安卓点击软件内 **「一键安装并配置星图定位助手」** 即可。'
           ) -join "`n"
           $assets = @(

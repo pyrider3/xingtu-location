@@ -40,6 +40,7 @@ from app import (  # noqa: E402
     reveal_ios_developer_mode,
     setup_android_device,
 )
+from driver_installer import APPLE_STORE_DEVICES_URI, AppleDriverInstaller  # noqa: E402
 from geo import AMAP_URL, OSM_URL, SAT_URL, PlaceSearch  # noqa: E402
 from routing import (  # noqa: E402
     RoadRouter,
@@ -238,6 +239,7 @@ class StudioController:
             "hint": "正在检测 iPhone / Android 设备…",
         }
         self.update_info: dict[str, Any] | None = None
+        self.driver_installer = AppleDriverInstaller(on_done=self._on_driver_install_done)
         self.last_heartbeat = time.monotonic()
         self.client_seen = False
         self.quit_requested = False
@@ -246,6 +248,9 @@ class StudioController:
         self._probe_thread = threading.Thread(target=self._probe_loop, daemon=True, name="win-usb-probe")
         self._probe_thread.start()
         threading.Thread(target=self._background_update_check, daemon=True, name="win-update-check").start()
+
+    def _on_driver_install_done(self, _status: dict[str, Any]) -> None:
+        self.refresh_devices_now()
 
     def _on_run_tick(self, snap: RunSnapshot) -> None:
         with self.lock:
@@ -321,6 +326,7 @@ class StudioController:
             "auto_restore_on_target": True,
             "follow_runner": True,
             "terms_accepted_version": "",
+            "onboarding_done": False,
         }
         try:
             loaded = json.loads(self.prefs_path.read_text(encoding="utf-8"))
@@ -407,6 +413,7 @@ class StudioController:
                 "history": list(self.history),
                 "prefs": dict(self.prefs),
                 "update_info": dict(self.update_info) if isinstance(self.update_info, dict) else None,
+                "driver_install": self.driver_installer.get_status(),
             }
 
     def update_prefs(self, updates: dict[str, Any]) -> dict[str, Any]:
@@ -426,6 +433,7 @@ class StudioController:
             "auto_restore_on_target",
             "follow_runner",
             "terms_accepted_version",
+            "onboarding_done",
         )
         with self.lock:
             for key in allowed:
@@ -769,6 +777,19 @@ def create_server(controller: StudioController, port: int = 0) -> ThreadingHTTPS
                     self._send_json(controller.android_disconnect_wifi(str(body.get("address", ""))))
                 elif path == "/api/update/check":
                     self._send_json(controller.check_updates_now())
+                elif path == "/api/driver/install_apple":
+                    self._send_json(controller.driver_installer.start())
+                elif path == "/api/driver/cancel":
+                    self._send_json(controller.driver_installer.cancel())
+                elif path == "/api/driver/open_store":
+                    if sys.platform == "win32":
+                        try:
+                            os.startfile(APPLE_STORE_DEVICES_URI)  # type: ignore[attr-defined]
+                        except OSError:
+                            webbrowser.open("https://apps.microsoft.com/detail/9NP83LWLPZ9K")
+                    else:
+                        webbrowser.open("https://apps.microsoft.com/detail/9NP83LWLPZ9K")
+                    self._send_json({"ok": True})
                 elif path == "/api/open_url":
                     target_url = str(body.get("url", "")).strip()
                     if target_url.startswith(f"https://github.com/{GITHUB_REPO}"):

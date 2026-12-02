@@ -863,6 +863,7 @@ const appState = {
   autoRestoreOnTarget: true,
   followRunner: true,
   termsAccepted: false,
+  onboardingDone: false,
   dockCollapsed: false,
   busy: false,
   appVersion: "4.1.0",
@@ -1331,6 +1332,60 @@ function makeDiagPill(text, cls = "") {
   return span;
 }
 
+function setStepDone(stepId, done) {
+  const el = $(stepId);
+  if (!el) return;
+  el.classList.toggle("step-done", Boolean(done));
+  const num = el.querySelector(".step-num");
+  if (num) {
+    num.textContent = done ? "✓" : (num.dataset.step || "");
+  }
+}
+
+let lastDriverStage = "idle";
+
+function renderDriverInstall(di) {
+  if (!di || typeof di !== "object") return;
+  const box = $("driver-progress-box");
+  const fill = $("driver-progress-fill");
+  const text = $("driver-progress-text");
+  const cancelBtn = $("driver-cancel-btn");
+  const installBtn = $("guide-ios-install-driver-btn");
+  if (!box) return;
+
+  const active = Boolean(di.running) || di.stage === "done" || di.stage === "error" || di.stage === "cancelled";
+  box.hidden = !active;
+  if (fill) fill.style.inlineSize = `${Math.round(clamp(Number(di.progress || 0), 0, 1) * 100)}%`;
+  if (text) text.textContent = di.message || "";
+  if (cancelBtn) cancelBtn.hidden = !(di.running && di.can_cancel);
+  if (installBtn) {
+    installBtn.disabled = Boolean(di.running);
+    if (di.running) installBtn.textContent = "正在自动下载并安装驱动…";
+    else if (lastDeviceState && !lastDeviceState.ios_driver_missing) installBtn.textContent = "✓ Apple 驱动已就绪（可点此修复）";
+    else installBtn.textContent = "一键联网下载并安装 Apple 驱动";
+  }
+
+  if (di.stage !== lastDriverStage) {
+    lastDriverStage = di.stage;
+    if (di.stage === "done" && di.message) {
+      showGuideFeedback(di.message, false);
+    } else if ((di.stage === "error" || di.stage === "cancelled") && di.message) {
+      showGuideFeedback(di.message, true);
+    }
+  }
+}
+
+async function startAppleDriverInstall() {
+  openSetupGuide("ios");
+  showGuideFeedback("正在准备从 Apple 官方联网下载并安装 USB 驱动…");
+  try {
+    const res = await api("/api/driver/install_apple", {});
+    renderDriverInstall(res);
+  } catch (e) {
+    showGuideFeedback(`启动驱动安装失败：${e.message}`, true);
+  }
+}
+
 function renderGuideDiagnostics(state) {
   const iosBox = $("ios-status-pills");
   const andBox = $("android-status-pills");
@@ -1342,8 +1397,12 @@ function renderGuideDiagnostics(state) {
   const iosDev = devices.find((d) => d.platform === "ios") || null;
   const andDev = devices.find((d) => d.platform === "android") || null;
 
-  if (state?.ios_driver_missing) {
-    iosBox.append(makeDiagPill("✗ 缺少 Apple 驱动", "warn"));
+  const iosDriverOk = !state?.ios_driver_missing;
+  const iosPairedOk = Boolean(iosDev && iosDev.paired);
+  const iosDevModeOk = Boolean(iosDev && (!iosDev.has_dev_mode || iosDev.dev_mode_enabled === true));
+
+  if (!iosDriverOk) {
+    iosBox.append(makeDiagPill("✗ 缺少 Apple 驱动（点步骤 1 一键安装）", "warn"));
   } else {
     iosBox.append(makeDiagPill("✓ Apple 驱动就绪", "ok"));
   }
@@ -1366,7 +1425,17 @@ function renderGuideDiagnostics(state) {
     }
   }
 
-  if (state?.adb_available) {
+  setStepDone("guide-ios-step1", iosDriverOk);
+  setStepDone("guide-ios-step2", iosPairedOk);
+  setStepDone("guide-ios-step3", iosPairedOk && iosDevModeOk);
+  $("guide-ios-step1")?.classList.toggle("highlight-step", !iosDriverOk);
+  $("guide-ios-step3")?.classList.toggle("highlight-step", iosDriverOk && iosPairedOk && !iosDevModeOk);
+
+  const andAdbOk = Boolean(state?.adb_available);
+  const andConnectedOk = Boolean(andDev && andDev.status_code !== "android_unauthorized");
+  const andReadyOk = Boolean(andDev && (andDev.helper_mock_allowed || andDev.supports_cmd_location));
+
+  if (andAdbOk) {
     andBox.append(makeDiagPill("✓ 内置 ADB 就绪", "ok"));
   } else {
     andBox.append(makeDiagPill("✗ 未找到 ADB", "warn"));
@@ -1384,6 +1453,23 @@ function renderGuideDiagnostics(state) {
     } else {
       andBox.append(makeDiagPill("✗ 需配置模拟位置应用", "warn"));
     }
+  }
+
+  setStepDone("guide-and-step1", andAdbOk);
+  setStepDone("guide-and-step2", andConnectedOk);
+  setStepDone("guide-and-step3", andReadyOk);
+
+  const anyReady = Boolean(state?.connected && state?.status_code === "ready");
+  const readyBanner = $("guide-ready-banner");
+  if (readyBanner) readyBanner.hidden = !anyReady;
+  const doneBtn = $("guide-done-btn");
+  if (doneBtn) {
+    doneBtn.textContent = anyReady ? "🎉 开始使用星图定位" : "暂不配置，先看地图";
+    doneBtn.className = anyReady ? "cta-primary compact-cta" : "cta-tonal compact-close";
+  }
+
+  if (state?.driver_install) {
+    renderDriverInstall(state.driver_install);
   }
 }
 
@@ -1443,10 +1529,11 @@ function renderSetupBanner(state) {
     ];
   } else if (code === "driver_missing" && !state.connected) {
     key = "driver_missing";
-    title = "未检测到 Apple 驱动（连接安卓无需此驱动）";
-    desc = "iPhone 用户请安装 Microsoft Store 版 Apple Devices 或 iTunes；安卓用户开启 USB 调试插线即可。";
+    title = "未检测到 Apple 驱动（安卓手机无需此驱动）";
+    desc = "点下方按钮即可由软件自动从 Apple 官方联网下载并仅安装轻量 USB 驱动，装完直接可用。";
     actions = [
-      { label: "打开新手连接向导", cls: "chip-btn", onClick: () => openSetupGuide("ios") },
+      { label: "一键联网安装 Apple 驱动", cls: "cta-primary compact-cta", onClick: () => startAppleDriverInstall() },
+      { label: "3 步新手向导", cls: "chip-btn", onClick: () => openSetupGuide("ios") },
     ];
   } else if (code === "android_unauthorized") {
     key = "android_unauthorized";
@@ -1592,6 +1679,8 @@ function updateDeviceStatus(state) {
   renderDeviceSwitcher(state);
   if ($("setup-guide-dialog")?.open) {
     renderGuideDiagnostics(state);
+  } else if (state.driver_install) {
+    renderDriverInstall(state.driver_install);
   }
 }
 
@@ -2169,15 +2258,41 @@ async function init() {
 
   // Setup Guide Modal wiring
   const guideDialog = $("setup-guide-dialog");
+  const markOnboardingDone = () => {
+    if (!appState.onboardingDone) {
+      appState.onboardingDone = true;
+      api("/api/prefs", { onboarding_done: true }).catch(() => {});
+    }
+  };
+  const closeGuide = () => {
+    markOnboardingDone();
+    closeTopLayer(guideDialog);
+  };
   $("guide-open-btn").onclick = () => openSetupGuide();
   $("footer-guide-btn").onclick = () => openSetupGuide();
-  $("guide-close-x").onclick = () => closeTopLayer(guideDialog);
+  $("guide-close-x").onclick = closeGuide;
+  $("guide-done-btn").onclick = closeGuide;
   document.querySelectorAll("[data-guide-tab]").forEach((btn) => {
     btn.onclick = () => {
       setGuideTab(btn.dataset.guideTab);
       showGuideFeedback("");
     };
   });
+  $("guide-ios-install-driver-btn").onclick = () => startAppleDriverInstall();
+  $("guide-ios-store-btn").onclick = async () => {
+    try {
+      await api("/api/driver/open_store", {});
+      showGuideFeedback("已尝试打开 Microsoft Store（Apple Devices），安装完成后点击下方重新检测即可。");
+    } catch (e) {
+      showGuideFeedback(e.message, true);
+    }
+  };
+  $("driver-cancel-btn").onclick = async () => {
+    try {
+      const res = await api("/api/driver/cancel", {});
+      renderDriverInstall(res);
+    } catch (e) {}
+  };
   $("guide-ios-pair-btn").onclick = () =>
     runHelperAction("/api/ios/pair", "正在触发 iPhone 信任弹窗，请在手机屏幕点击信任…", true);
   $("guide-ios-reveal-btn").onclick = () =>
@@ -2188,6 +2303,9 @@ async function init() {
     runHelperAction("/api/android/open_dev_options", "正在手机上打开开发者选项…", true);
   $("guide-refresh-btn").onclick = () =>
     runHelperAction("/api/device/refresh", "正在重新检测已连接的 iPhone / Android 设备…", true);
+  if (guideDialog) {
+    guideDialog.addEventListener("close", markOnboardingDone);
+  }
   wireModalDialog(guideDialog);
 
   // Wireless Connection Modal wiring
@@ -2289,14 +2407,18 @@ async function init() {
     if (termsDialog.dataset.mandatory !== "true") closeTopLayer(termsDialog);
   };
   $("terms-accept-btn").onclick = async () => {
-    if (!appState.termsAccepted) {
+    const firstAccept = !appState.termsAccepted;
+    if (firstAccept) {
       appState.termsAccepted = true;
       try {
         await api("/api/prefs", { terms_accepted_version: TERMS_VERSION });
       } catch (e) {}
     }
     termsDialog.dataset.mandatory = "false";
-    closeTopLayer(termsDialog);
+    await closeTopLayer(termsDialog);
+    if (firstAccept && !appState.onboardingDone && !(lastDeviceState?.connected && lastDeviceState?.status_code === "ready")) {
+      openSetupGuide();
+    }
   };
   $("terms-decline-btn").onclick = async () => {
     $("terms-declined-note").hidden = false;
@@ -2313,8 +2435,11 @@ async function init() {
   wireModalDialog(termsDialog);
 
   appState.termsAccepted = prefs.terms_accepted_version === TERMS_VERSION;
+  appState.onboardingDone = Boolean(prefs.onboarding_done);
   if (!appState.termsAccepted) {
     openTermsDialog(true);
+  } else if (!appState.onboardingDone && !(state.connected && state.status_code === "ready")) {
+    openSetupGuide();
   }
 
   setInterval(pollState, 900);
