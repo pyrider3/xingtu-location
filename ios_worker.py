@@ -759,7 +759,11 @@ class UniversalIosTunnel:
         return any(str(getattr(d, "serial", "")) == self.serial for d in usb_devs)
 
     async def _precheck_usb_lockdown(self) -> tuple[str, Any | None]:
-        """Validate pairing & Developer Mode over USB before opening a tunnel.
+        """Validate pairing and read iOS version over USB before opening a tunnel.
+
+        Intentionally does NOT hard-block on DeveloperModeStatus before attempting the RSD tunnel:
+        if the device already exposes CoreDeviceProxy + dtservicehub, simulation proceeds immediately;
+        only when dtservicehub is actually absent do we check Developer Mode / auto-mount DDI.
 
         Returns (ios_version, legacy_lockdown_if_ios_lt_17_else_None).
         """
@@ -772,20 +776,6 @@ class UniversalIosTunnel:
                 raise NotPairedError()
             vals = getattr(ld, "all_values", {}) or {}
             ios_ver = str(vals.get("ProductVersion") or getattr(ld, "product_version", "") or "")
-            has_dev = False
-            try:
-                has_dev = bool(ld.has_developer_mode)
-            except Exception:
-                has_dev = False
-            if has_dev:
-                try:
-                    dev_ok = bool(await asyncio.wait_for(ld.get_developer_mode_status(), timeout=3.0))
-                    if not dev_ok:
-                        raise DeveloperModeIsNotEnabledError()
-                except (DeveloperModeIsNotEnabledError, PasswordRequiredError, PasscodeRequiredError):
-                    raise
-                except Exception:
-                    pass
             major, _minor = _parse_ios_version(ios_ver)
             if 0 < major < 17:
                 # Keep lockdown open for direct legacy DtSimulateLocation on iOS 15/16
