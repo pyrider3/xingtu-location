@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 import shutil
 import socket
@@ -17,11 +18,14 @@ from typing import Any
 HELPER_PACKAGE = "com.xingtu.mockhelper"
 HELPER_ACTIVITY = f"{HELPER_PACKAGE}/.MainActivity"
 HELPER_SERVICE = f"{HELPER_PACKAGE}/.MockLocationService"
-HELPER_MIN_VERSION_CODE = 3
+SHELL_DAEMON_CLASS = f"{HELPER_PACKAGE}.ShellMockDaemon"
+SHELL_DAEMON_REMOTE_APK = "/data/local/tmp/xingtu-helper.apk"
+HELPER_MIN_VERSION_CODE = 4
 HELPER_PORT = 19876
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 _PROP_CACHE: dict[str, dict[str, Any]] = {}
+_SHELL_MOCK_CACHE: dict[str, bool] = {}
 
 _STRICT_OEM_MAP: dict[str, str] = {
     "xiaomi": "xiaomi",
@@ -88,7 +92,11 @@ def _base_dirs() -> list[Path]:
 
 
 def _sub_kwargs() -> dict[str, Any]:
-    return {"creationflags": _CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+    if sys.platform == "win32":
+        env = os.environ.copy()
+        env.setdefault("ADB_LIBUSB", "0")
+        return {"creationflags": _CREATE_NO_WINDOW, "env": env}
+    return {}
 
 
 def resolve_adb() -> Path | None:
@@ -468,11 +476,35 @@ def probe_android_devices() -> dict[str, Any]:
         oem_family = str(props.get("oem_family", "") or "")
         strict_oem = bool(props.get("strict_oem", False))
         installed, helper_allowed, shell_allowed = _inspect_mock_caps(serial)
-        supports_cmd = sdk >= 31 and (not strict_oem)
+        supports_cmd = sdk >= 31 and ((not strict_oem) or (oem_family == "vivo"))
+        if supports_cmd and oem_family == "vivo" and not shell_allowed:
+            cached_ok = _SHELL_MOCK_CACHE.get(serial)
+            if cached_ok is None:
+                try:
+                    r_ops = _run_adb(
+                        ["shell", "appops", "set", "2000", "android:mock_location", "allow"],
+                        serial=serial,
+                        timeout=4.0,
+                    )
+                    ops_out = (r_ops.stderr + " " + r_ops.stdout).strip()
+                    if r_ops.returncode == 0 and not _has_cmd_error(ops_out):
+                        _, _, shell_allowed = _inspect_mock_caps(serial)
+                        _SHELL_MOCK_CACHE[serial] = shell_allowed
+                    else:
+                        _SHELL_MOCK_CACHE[serial] = False
+                except Exception:
+                    _SHELL_MOCK_CACHE[serial] = False
+            elif cached_ok:
+                shell_allowed = True
+
         conn_tag = "Wi-Fi 无线" if is_wifi else "USB"
         ver_tag = f"Android {ver} · " if ver else ""
 
-        if helper_allowed:
+        if oem_family == "vivo" and supports_cmd and shell_allowed:
+            mock_mode = "cmd_location"
+            status_code = "ready"
+            hint = f"{ver_tag}{conn_tag} · 原生直连已就绪（vivo 防冻结模式）"
+        elif helper_allowed:
             mock_mode = "helper_apk"
             status_code = "ready"
             hint = f"{ver_tag}{conn_tag} · 定位助手已就绪"
@@ -691,6 +723,21 @@ def setup_android_device(serial: str | None = None) -> dict[str, Any]:
 
     dev_serial = str(target_dev["serial"])
     oem_family = str(target_dev.get("oem_family", "") or "")
+    sdk = int(target_dev.get("sdk", 0) or 0)
+    if oem_family == "vivo" and sdk >= 31:
+        try:
+            res = _run_adb(["shell", "appops", "set", "2000", "android:mock_location", "allow"], serial=dev_serial, timeout=5.0)
+            _, _, shell_allowed = _inspect_mock_caps(dev_serial)
+            if res.returncode == 0 and shell_allowed:
+                _SHELL_MOCK_CACHE[dev_serial] = True
+                return {
+                    "ok": True,
+                    "ready": True,
+                    "needs_manual_select": False,
+                    "message": "已开启 vivo 原生直连模拟位置权限（绕过 OriginOS 后台冻结），现在可以直接开始模拟！",
+                }
+        except Exception:
+            pass
     apk = resolve_helper_apk()
 
     if apk is not None:
@@ -832,11 +879,14 @@ class AndroidSession:
 
     def __init__(self, serial: str):
         self.serial = serial
-        self.engine = ""  # "helper_apk" | "cmd_location"
+        self.engine = ""  # "shell_daemon" | "helper_apk" | "cmd_location"
         self.local_port: int | None = None
         self.sock: socket.socket | None = None
         self._rfile = None
+        self._shell_proc: subprocess.Popen[str] | None = None
+        self._shell_lines: queue.Queue[str | None] | None = None
         self._cmd_providers: list[str] = []
+        self._cmd_tick: int = 0
         self.active_providers: list[str] = []
         self.verified = False
         self.verify_detail = ""
@@ -844,7 +894,26 @@ class AndroidSession:
     def connect(self) -> None:
         props = _get_device_props(self.serial)
         sdk = int(props.get("sdk", 0) or 0)
+        oem_family = str(props.get("oem_family", "") or "")
         strict_oem = bool(props.get("strict_oem", False))
+
+        # On Android 12+ (especially vivo/iQOO OriginOS 6 with persist.vivo.support.freeze_fgapp=true),
+        # launching ShellMockDaemon via `app_process` under uid 2000 (com.android.shell) gives BOTH:
+        # 1. Total immunity to OriginOS fast_freezer (shell process, never frozen).
+        # 2. Full android.location.Location injection (satellites, altitude, speed, bearing, accuracies)
+        #    at 300ms ticks so strict map/running SDKs (Amap/Tencent/Keep) accept the GPS fix.
+        if sdk >= 31 and ((oem_family == "vivo") or (not strict_oem)):
+            try:
+                self._connect_shell_daemon()
+                self.engine = "shell_daemon"
+                _SHELL_MOCK_CACHE[self.serial] = True
+                return
+            except Exception:
+                self.close()
+                if oem_family == "vivo":
+                    # Fall back to helper_apk or cmd_location below
+                    pass
+
         installed, helper_allowed, shell_allowed = _inspect_mock_caps(self.serial)
         apk = resolve_helper_apk()
 
@@ -890,6 +959,8 @@ class AndroidSession:
         assert self.local_port is not None
         last_err: Exception | None = None
         for _ in range(attempts):
+            s: socket.socket | None = None
+            rf = None
             try:
                 s = socket.create_connection(("127.0.0.1", self.local_port), timeout=2.5)
                 s.settimeout(3.0)
@@ -900,10 +971,18 @@ class AndroidSession:
                     self.sock = s
                     self._rfile = rf
                     return True, None
-                rf.close()
-                s.close()
             except Exception as exc:
                 last_err = exc
+            if rf is not None:
+                try:
+                    rf.close()
+                except Exception:
+                    pass
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
             time.sleep(0.25)
         return False, last_err
 
@@ -956,7 +1035,121 @@ class AndroidSession:
             f"无法连接手机端「星图定位助手」服务（{last_err2 or last_err}）：请在手机上手动点开一次「星图定位助手」App 并允许后台运行后重试"
         )
 
+    def _read_shell_line(self, timeout: float = 4.0) -> str:
+        q = self._shell_lines
+        if q is None:
+            raise RuntimeError("壳层定位守护进程未连接")
+        try:
+            line = q.get(timeout=timeout)
+        except queue.Empty as exc:
+            raise TimeoutError("壳层定位守护进程响应超时") from exc
+        if line is None:
+            raise RuntimeError("壳层定位守护进程已退出")
+        return line.strip()
+
+    def _connect_shell_daemon(self) -> None:
+        adb = resolve_adb()
+        apk = resolve_helper_apk()
+        if adb is None or apk is None:
+            raise RuntimeError("缺少 ADB 或助手 APK，无法启动壳层守护进程")
+
+        # Stop any stale/frozen helper APK process and grant uid 2000 mock_location
+        try:
+            _run_adb(["shell", "am", "force-stop", HELPER_PACKAGE], serial=self.serial, timeout=3.5)
+        except Exception:
+            pass
+        res_ops = _run_adb(
+            ["shell", "appops", "set", "2000", "android:mock_location", "allow"],
+            serial=self.serial,
+            timeout=5.0,
+        )
+        ops_out = (res_ops.stderr + " " + res_ops.stdout).strip()
+        if res_ops.returncode != 0 or _has_cmd_error(ops_out):
+            raise RuntimeError(f"系统禁止 uid 2000 模拟位置权限：{ops_out or 'SecurityException'}")
+
+        # Stage APK in /data/local/tmp (read-only 0444 for Android 14+ ART safety) if missing or changed
+        local_size = apk.stat().st_size
+        need_push = True
+        try:
+            st = _run_adb(
+                ["shell", f"stat -c %s {SHELL_DAEMON_REMOTE_APK} 2>/dev/null"],
+                serial=self.serial,
+                timeout=3.5,
+            )
+            if st.returncode == 0 and st.stdout.strip().isdigit() and int(st.stdout.strip()) == local_size:
+                need_push = False
+        except Exception:
+            pass
+        if need_push:
+            _run_adb(["shell", f"rm -f {SHELL_DAEMON_REMOTE_APK}"], serial=self.serial, timeout=3.5)
+            push = _run_adb(["push", str(apk), SHELL_DAEMON_REMOTE_APK], serial=self.serial, timeout=15.0)
+            if push.returncode != 0:
+                raise RuntimeError(f"推送壳层定位引擎失败：{push.stderr.strip() or push.stdout.strip()}")
+            _run_adb(["shell", f"chmod 444 {SHELL_DAEMON_REMOTE_APK}"], serial=self.serial, timeout=3.5)
+
+        cmd = [
+            str(adb),
+            "-s",
+            self.serial,
+            "shell",
+            f"CLASSPATH={SHELL_DAEMON_REMOTE_APK} app_process /system/bin {SHELL_DAEMON_CLASS}",
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            **_sub_kwargs(),
+        )
+        q: queue.Queue[str | None] = queue.Queue()
+
+        def _pump() -> None:
+            try:
+                assert proc.stdout is not None
+                for raw in proc.stdout:
+                    q.put(raw)
+            except Exception:
+                pass
+            finally:
+                q.put(None)
+
+        threading.Thread(target=_pump, daemon=True, name="android-shell-daemon-io").start()
+        self._shell_proc = proc
+        self._shell_lines = q
+
+        # Wait for READY line (skip any benign ART/linker warning lines before READY)
+        deadline = time.monotonic() + 6.0
+        ready = False
+        last_line = ""
+        while time.monotonic() < deadline:
+            rem = max(0.2, deadline - time.monotonic())
+            line = self._read_shell_line(timeout=rem)
+            last_line = line
+            if line.startswith("READY"):
+                ready = True
+                break
+            if line.startswith("FATAL") or "ClassNotFoundException" in line or "Aborted" in line:
+                raise RuntimeError(f"壳层定位守护进程启动失败：{line}")
+        if not ready:
+            raise RuntimeError(f"壳层定位守护进程未就绪：{last_line}")
+
+        assert proc.stdin is not None
+        proc.stdin.write("PING\n")
+        proc.stdin.flush()
+        pong = self._read_shell_line(timeout=3.5)
+        if not pong.startswith("OK"):
+            raise RuntimeError(f"壳层定位守护进程握手失败：{pong}")
+
     def _connect_cmd_location(self) -> None:
+        # Stop any stale/frozen helper APK process so its mock providers don't conflict with uid 2000
+        try:
+            _run_adb(["shell", "am", "force-stop", HELPER_PACKAGE], serial=self.serial, timeout=3.5)
+        except Exception:
+            pass
         res_ops = _run_adb(["shell", "appops", "set", "2000", "android:mock_location", "allow"], serial=self.serial, timeout=5.0)
         ops_out = (res_ops.stderr + " " + res_ops.stdout).strip()
         if res_ops.returncode != 0 or _has_cmd_error(ops_out):
@@ -1007,6 +1200,21 @@ class AndroidSession:
         self.active_providers = list(added)
 
     def set_location(self, lat: float, lon: float, speed_mps: float = 0.0, bearing_deg: float = 0.0) -> None:
+        if self.engine == "shell_daemon":
+            proc = self._shell_proc
+            if proc is None or proc.stdin is None or proc.poll() is not None:
+                raise RuntimeError("壳层定位守护进程连接已断开")
+            cmd = f"SET {lat:.7f} {lon:.7f} {max(0.0, speed_mps):.2f} {bearing_deg % 360.0:.1f} 3.0\n"
+            proc.stdin.write(cmd)
+            proc.stdin.flush()
+            resp = self._read_shell_line(timeout=4.0)
+            if not resp.startswith("OK"):
+                raise RuntimeError(f"壳层定位写入失败：{resp or '连接中断'}")
+            parts = resp.split(None, 1)
+            if len(parts) > 1 and parts[1]:
+                self.active_providers = [p.strip() for p in parts[1].split(",") if p.strip()]
+            return
+
         if self.engine == "helper_apk":
             if self.sock is None or self._rfile is None:
                 raise RuntimeError("定位助手连接已断开")
@@ -1023,25 +1231,41 @@ class AndroidSession:
             return
 
         if self.engine == "cmd_location":
+            providers = self._cmd_providers or ["gps"]
+            self._cmd_tick = (self._cmd_tick + 1) & 0x7FFFFFFF
+            jlat = ((self._cmd_tick % 3) - 1) * 0.0000008
+            jlon = (((self._cmd_tick // 3) % 3) - 1) * 0.0000008
+            acc = max(1.8, 3.2 + ((self._cmd_tick % 5) - 2) * 0.25)
+            # Batch all providers into a single adb shell invocation for ~120ms latency & low USB load
+            # Omit --time so Android stamps the phone's own clock (avoids PC-vs-phone clock skew)
+            batch_cmd = "; ".join(
+                f"cmd location providers set-test-provider-location {p} --location {lat + jlat:.7f},{lon + jlon:.7f} --accuracy {acc:.2f}"
+                for p in providers
+            )
+            r = _run_adb(["shell", batch_cmd], serial=self.serial, timeout=4.5)
+            combined = (r.stdout + " " + r.stderr).strip()
+            if r.returncode == 0 and not _has_cmd_error(combined):
+                return
+
+            # Fallback per-provider (and re-register once if ROM evicted test providers)
             ok_any = False
-            last_err = ""
-            for provider in self._cmd_providers or ["gps"]:
-                # Omit --time so Android stamps the phone's own clock (avoids PC-vs-phone clock skew)
-                r = _run_adb(
+            last_err = combined
+            for provider in providers:
+                rp = _run_adb(
                     [
                         "shell", "cmd", "location", "providers", "set-test-provider-location",
                         provider,
-                        "--location", f"{lat:.7f},{lon:.7f}",
-                        "--accuracy", "3.2",
+                        "--location", f"{lat + jlat:.7f},{lon + jlon:.7f}",
+                        "--accuracy", f"{acc:.2f}",
                     ],
                     serial=self.serial,
                     timeout=4.0,
                 )
-                combined = (r.stdout + " " + r.stderr).strip()
-                if r.returncode == 0 and not _has_cmd_error(combined):
+                c2 = (rp.stdout + " " + rp.stderr).strip()
+                if rp.returncode == 0 and not _has_cmd_error(c2):
                     ok_any = True
                 else:
-                    last_err = combined
+                    last_err = c2
             if not ok_any:
                 raise RuntimeError(f"写入安卓模拟坐标失败：{last_err or '设备已断开'}")
 
@@ -1061,6 +1285,20 @@ class AndroidSession:
 
     def clear(self) -> bool:
         ok = False
+        if self.engine == "shell_daemon":
+            try:
+                proc = self._shell_proc
+                if proc is not None and proc.stdin is not None and proc.poll() is None:
+                    proc.stdin.write("CLEAR\nQUIT\n")
+                    proc.stdin.flush()
+                    resp = self._read_shell_line(timeout=2.5)
+                    ok = resp.startswith("OK")
+            except Exception:
+                ok = False
+            if clear_cmd_location_once(self.serial):
+                ok = True
+            self.close()
+            return ok
         if self.engine == "helper_apk":
             try:
                 if self.sock is not None and self._rfile is not None:
@@ -1085,6 +1323,27 @@ class AndroidSession:
         return ok
 
     def close(self) -> None:
+        proc = self._shell_proc
+        self._shell_proc = None
+        self._shell_lines = None
+        if proc is not None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                if proc.poll() is None:
+                    proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
         try:
             if self._rfile is not None:
                 self._rfile.close()
@@ -1110,25 +1369,24 @@ def clear_cmd_location_once(serial: str | None = None) -> bool:
     if not target:
         return False
     ok = False
-    for provider in ("gps", "network", "fused"):
-        try:
-            _run_adb(["shell", "cmd", "location", "providers", "set-test-provider-enabled", provider, "false"], serial=target, timeout=4.0)
-            r = _run_adb(["shell", "cmd", "location", "providers", "remove-test-provider", provider], serial=target, timeout=4.0)
-            if r.returncode == 0:
-                ok = True
-        except Exception:
-            pass
     try:
-        _run_adb(["shell", "appops", "set", "2000", "android:mock_location", "default"], serial=target, timeout=4.0)
-    except Exception:
-        pass
-    try:
-        r2 = _run_adb(
-            ["shell", "am", "startservice", "-n", HELPER_SERVICE, "-a", f"{HELPER_PACKAGE}.CLEAR"],
+        r = _run_adb(
+            [
+                "shell",
+                (
+                    "for p in gps network fused; do "
+                    "cmd location providers set-test-provider-enabled $p false 2>/dev/null; "
+                    "cmd location providers remove-test-provider $p 2>/dev/null; "
+                    "done; "
+                    "appops set 2000 android:mock_location default 2>/dev/null; "
+                    f"am force-stop {HELPER_PACKAGE} 2>/dev/null; "
+                    "echo CLEARED_OK"
+                ),
+            ],
             serial=target,
-            timeout=4.0,
+            timeout=5.0,
         )
-        if r2.returncode == 0:
+        if r.returncode == 0 and "CLEARED_OK" in r.stdout:
             ok = True
     except Exception:
         pass
@@ -1286,8 +1544,8 @@ class AndroidBridge:
                 with self._lock:
                     if self.dirty or self.mode != "active" or self.quit_requested:
                         continue
-                # Refresh keepalive (1.0s for cmd_location; 3.5s for helper APK which ticks at 300ms internally)
-                keepalive = 1.0 if (session is not None and session.engine == "cmd_location") else 3.5
+                # Refresh keepalive (0.8s for cmd_location; 3.5s for helper APK which ticks at 300ms internally)
+                keepalive = 0.8 if (session is not None and session.engine == "cmd_location") else 3.5
                 self._wait(timeout=keepalive)
         finally:
             if session is not None:

@@ -45,7 +45,8 @@ jobs:
         shell: pwsh
         run: |
           $zipPath = "platform-tools-windows.zip"
-          Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $zipPath
+          # Pin r35.0.2 (AdbWinApi WinUSB) — r37.0.x libadbusbconnection causes USB offline hangs on vivo OriginOS 6
+          Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools_r35.0.2-win.zip" -OutFile $zipPath
           Expand-Archive -Path $zipPath -DestinationPath "pt_extract" -Force
           New-Item -ItemType Directory -Force -Path "windows/platform-tools" | Out-Null
           foreach ($f in @("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "libwinpthread-1.dll")) {

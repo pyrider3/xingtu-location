@@ -450,10 +450,17 @@ public class MockLocationService extends Service {
             @Override
             public void run() {
                 try {
-                    serverSocket = new ServerSocket(BRIDGE_PORT, 4, InetAddress.getByName("127.0.0.1"));
+                    serverSocket = new ServerSocket(BRIDGE_PORT, 8, InetAddress.getByName("127.0.0.1"));
                     while (serverRunning) {
-                        Socket client = serverSocket.accept();
-                        handleClient(client);
+                        final Socket client = serverSocket.accept();
+                        Thread worker = new Thread(new Runnable() {
+                            @Override
+                            public void run() {
+                                handleClient(client);
+                            }
+                        }, "xingtu-tcp-client");
+                        worker.setDaemon(true);
+                        worker.start();
                     }
                 } catch (Throwable t) {
                     Log.w(TAG, "TCP server stopped: " + t.getMessage());
@@ -477,19 +484,21 @@ public class MockLocationService extends Service {
     }
 
     private void handleClient(Socket client) {
-        try (Socket s = client;
-             BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
-             BufferedWriter out = new BufferedWriter(new OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = in.readLine()) != null) {
-                String trimmed = line.trim();
-                if (trimmed.isEmpty()) {
-                    continue;
+        try (Socket s = client) {
+            s.setSoTimeout(30000);
+            try (BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
+                 BufferedWriter out = new BufferedWriter(new OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = in.readLine()) != null) {
+                    String trimmed = line.trim();
+                    if (trimmed.isEmpty()) {
+                        continue;
+                    }
+                    String reply = dispatchLine(trimmed);
+                    out.write(reply);
+                    out.write('\n');
+                    out.flush();
                 }
-                String reply = dispatchLine(trimmed);
-                out.write(reply);
-                out.write('\n');
-                out.flush();
             }
         } catch (Throwable ignored) {
         }

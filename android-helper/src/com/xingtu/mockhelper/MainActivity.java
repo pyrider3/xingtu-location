@@ -33,7 +33,7 @@ public class MainActivity extends Activity {
         scroll.addView(root);
 
         TextView title = new TextView(this);
-        title.setText("星图定位助手 v1.2");
+        title.setText("星图定位助手 v1.3");
         title.setTextSize(24f);
         root.addView(title);
 
