@@ -741,36 +741,54 @@ def setup_android_device(serial: str | None = None) -> dict[str, Any]:
     apk = resolve_helper_apk()
 
     if apk is not None:
-        # Install or update helper APK
-        try:
-            inst = _run_adb(["install", "-r", "-g", str(apk)], serial=dev_serial, timeout=35.0)
-            combined = (inst.stdout + "\n" + inst.stderr).strip()
-            if inst.returncode != 0 and "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in combined:
-                _run_adb(["uninstall", HELPER_PACKAGE], serial=dev_serial, timeout=15.0)
-                inst = _run_adb(["install", "-g", str(apk)], serial=dev_serial, timeout=35.0)
+        already_installed, _, _ = _inspect_mock_caps(dev_serial)
+        installed_ver = _installed_helper_version(dev_serial) if already_installed else 0
+        need_install = (not already_installed) or (installed_ver < HELPER_MIN_VERSION_CODE)
+
+        # Install or update helper APK WITHOUT '-g' (INSTALL_GRANT_ALL_REQUESTED_PERMISSIONS):
+        # Xiaomi HyperOS / MIUI & some Chinese OEMs throw SecurityException on '-g' unless
+        # "USB 调试（安全设置）" is enabled; runtime permissions are granted best-effort afterwards.
+        if need_install:
+            try:
+                inst = _run_adb(["install", "-r", str(apk)], serial=dev_serial, timeout=35.0)
                 combined = (inst.stdout + "\n" + inst.stderr).strip()
-            if inst.returncode != 0 and "Success" not in combined:
-                # OEM ROMs (Xiaomi HyperOS / vivo OriginOS / OPPO ColorOS) may block USB install
-                if any(k in combined for k in ("USER_RESTRICTED", "INSTALL_CANCELED_BY_USER", "VERIFICATION_FAILURE")):
-                    if oem_family == "xiaomi":
-                        msg = (
-                            "小米 HyperOS 拦截了 USB 安装：请在手机 开发者选项 中开启「USB 安装」（需登录小米账号）"
-                            "并关闭「监控 ADB 安装应用」，或在手机弹窗点「继续安装」，然后重试。"
+                if inst.returncode != 0 and (
+                    "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in combined
+                    or "INSTALL_FAILED_VERSION_DOWNGRADE" in combined
+                ):
+                    _run_adb(["uninstall", HELPER_PACKAGE], serial=dev_serial, timeout=15.0)
+                    inst = _run_adb(["install", str(apk)], serial=dev_serial, timeout=35.0)
+                    combined = (inst.stdout + "\n" + inst.stderr).strip()
+                if inst.returncode != 0 and "Success" not in combined:
+                    # OEM ROMs (Xiaomi HyperOS / vivo OriginOS / OPPO ColorOS) may block USB install
+                    if any(
+                        k in combined
+                        for k in (
+                            "USER_RESTRICTED",
+                            "INSTALL_CANCELED_BY_USER",
+                            "VERIFICATION_FAILURE",
+                            "INSTALL_GRANT_RUNTIME_PERMISSIONS",
                         )
-                    elif oem_family == "vivo":
-                        msg = (
-                            "vivo OriginOS 拦截了 USB 安装：请在手机弹窗中点击「继续安装」（若需密码请验证 vivo 账号），"
-                            "或把 xingtu-android-helper.apk 传到手机手动安装，然后重试。"
-                        )
-                    else:
-                        msg = (
-                            "手机拦截了 USB 安装：请在手机 开发者选项 中开启「USB 安装」"
-                            "或点击手机屏幕上的「继续安装」，然后重试。"
-                        )
-                    return {"ok": False, "ready": False, "message": msg}
-                return {"ok": False, "ready": False, "message": f"安装星图定位助手失败：{combined or '请检查手机确认弹窗'}"}
-        except Exception as exc:
-            return {"ok": False, "ready": False, "message": f"安装定位助手超时或出错：{exc}"}
+                    ):
+                        if oem_family == "xiaomi":
+                            msg = (
+                                "小米 HyperOS 拦截了 USB 安装：请在手机 开发者选项 中开启「USB 安装」（需登录小米账号）"
+                                "并关闭「监控 ADB 安装应用」，或在手机弹窗点「继续安装」，然后重试。"
+                            )
+                        elif oem_family == "vivo":
+                            msg = (
+                                "vivo OriginOS 拦截了 USB 安装：请在手机弹窗中点击「继续安装」（若需密码请验证 vivo 账号），"
+                                "或把 xingtu-android-helper.apk 传到手机手动安装，然后重试。"
+                            )
+                        else:
+                            msg = (
+                                "手机拦截了 USB 安装：请在手机 开发者选项 中开启「USB 安装」"
+                                "或点击手机屏幕上的「继续安装」，然后重试。"
+                            )
+                        return {"ok": False, "ready": False, "message": msg}
+                    return {"ok": False, "ready": False, "message": f"安装星图定位助手失败：{combined or '请检查手机确认弹窗'}"}
+            except Exception as exc:
+                return {"ok": False, "ready": False, "message": f"安装定位助手超时或出错：{exc}"}
 
         # Grant runtime permissions and background exemption quietly (prevents OEM freezer from halting mock ticks)
         for perm in (
